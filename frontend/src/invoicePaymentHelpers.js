@@ -14,9 +14,24 @@ export function invoiceBalanceDue(inv) {
 
 export function isInvoiceFullyPaid(inv) {
   const status = String(inv?.status || "").trim();
-  if (status === "Paid" || status === "Waived") return true;
+  if (status === "Paid" || status === "Waived" || status === "Deleted") return true;
   if (status === "Wave-off Rejected") return true;
   return invoiceBalanceDue(inv) <= 0.009;
+}
+
+export function isInvoiceDeleted(inv) {
+  return String(inv?.status || "").trim() === "Deleted";
+}
+
+/** Unpaid invoices with no approved payment may be soft-deleted by staff. */
+export function isUnpaidInvoiceDeletable(inv) {
+  if (!inv || typeof inv !== "object") return false;
+  if (isInvoiceDeleted(inv)) return false;
+  const status = String(inv.status || "").trim();
+  if (status === "Paid" || status === "Waived" || status === "Partially Paid") return false;
+  if (status === "Wave-off Rejected") return false;
+  if (invoiceApprovedPaid(inv) > 0.009) return false;
+  return true;
 }
 
 export function invoiceHasOpenBalance(inv) {

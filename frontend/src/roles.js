@@ -13,6 +13,11 @@ export function canRequestInvoiceAmountChangePortalRole(role) {
   return isRecognizedPortalRole(normalized);
 }
 
+/** Any staff account (not Student) may soft-delete unpaid invoices. */
+export function canDeleteUnpaidInvoicePortalRole(role) {
+  return canRequestInvoiceAmountChangePortalRole(role);
+}
+
 /** Any portal user (staff or student) may upload invoice payment evidence (receipts, bank slips, cash). */
 export function canUploadInvoicePaymentEvidencePortalRole(role) {
   return isRecognizedPortalRole(role);

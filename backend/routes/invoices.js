@@ -63,9 +63,30 @@ function invoiceBalanceDue(invoice) {
 
 function isInvoiceFullyPaid(invoice) {
   const status = String(invoice?.status || "").trim();
-  if (status === "Paid" || status === "Waived") return true;
+  if (status === "Paid" || status === "Waived" || status === "Deleted") return true;
   if (status === "Wave-off Rejected") return true;
   return invoiceBalanceDue(invoice) <= 0.009;
+}
+
+function isInvoiceDeleted(invoice) {
+  return String(invoice?.status || "").trim() === "Deleted";
+}
+
+/** Staff (non-Student) may soft-delete invoices that still have no approved payment. */
+function canActorDeleteUnpaidInvoice(actorRole) {
+  const role = String(actorRole || "").trim();
+  if (!role) return false;
+  return role.toLowerCase() !== "student";
+}
+
+function isUnpaidInvoiceDeletable(invoice) {
+  if (!invoice || typeof invoice !== "object") return false;
+  if (isInvoiceDeleted(invoice)) return false;
+  const status = String(invoice.status || "").trim();
+  if (status === "Paid" || status === "Waived" || status === "Partially Paid") return false;
+  if (status === "Wave-off Rejected") return false;
+  if (approvedPaidAmount(invoice) > 0.009) return false;
+  return true;
 }
 
 function mapInvoiceToWaveOffRequest(invoice, studentNameById = new Map()) {
@@ -463,6 +484,74 @@ async function handle(req, res, url) {
     return true;
   }
 
+  if (req.method === "POST" && /^\/api\/invoices\/[^/]+\/delete\/?$/.test(url.pathname)) {
+    try {
+      const invoiceId = decodeURIComponent(url.pathname.replace("/api/invoices/", "").split("/")[0] || "").trim();
+      if (!invoiceId) {
+        sendJson(res, 400, { ok: false, error: "Invoice ID is required." });
+        return true;
+      }
+      const body = await parseBody(req);
+      const actorRole = String(body.actorRole || "").trim();
+      const actorId = String(body.actorId || body.deletedByUserId || "").trim();
+      const actorName = String(body.actorName || body.deletedByName || "").trim();
+
+      if (!canActorDeleteUnpaidInvoice(actorRole)) {
+        sendJson(res, 403, { ok: false, error: "Only staff can delete unpaid invoices." });
+        return true;
+      }
+
+      const invoices = await readInvoices();
+      const idx = invoices.findIndex((inv) => String(inv.id || "") === invoiceId);
+      if (idx === -1) {
+        sendJson(res, 404, { ok: false, error: "Invoice not found." });
+        return true;
+      }
+      const current = invoices[idx];
+      if (isInvoiceDeleted(current)) {
+        sendJson(res, 400, { ok: false, error: "This invoice is already deleted." });
+        return true;
+      }
+      if (!isUnpaidInvoiceDeletable(current)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "Only unpaid invoices with no approved payment can be deleted.",
+        });
+        return true;
+      }
+
+      const deletedAt = new Date().toISOString();
+      const merged = {
+        ...current,
+        status: "Deleted",
+        deletedAt,
+        deletedByUserId: actorId || undefined,
+        deletedByName: actorName || undefined,
+        deletedByRole: actorRole || undefined,
+        updatedAt: deletedAt,
+      };
+      if (String(current.waveOffStatus || "").trim().toLowerCase() === "pending") {
+        merged.waveOffStatus = "cancelled";
+      }
+
+      const updated = [...invoices];
+      updated[idx] = merged;
+      await writeInvoices(updated);
+
+      logEvent("invoice-delete", "soft-deleted", {
+        id: invoiceId,
+        studentId: merged.studentId,
+        deletedByUserId: actorId,
+        deletedByRole: actorRole,
+      });
+
+      sendJson(res, 200, { ok: true, data: publicInvoiceRecord(req, merged) });
+    } catch {
+      sendJson(res, 400, { ok: false, error: "Invalid request body." });
+    }
+    return true;
+  }
+
   if (req.method === "POST" && /^\/api\/invoices\/[^/]+\/decide-wave-off\/?$/.test(url.pathname)) {
     try {
       const invoiceId = decodeURIComponent(url.pathname.replace("/api/invoices/", "").split("/")[0] || "").trim();
@@ -624,6 +713,10 @@ async function handle(req, res, url) {
         return true;
       }
       const currentInvoice = invoices[idx];
+      if (isInvoiceDeleted(currentInvoice)) {
+        sendJson(res, 400, { ok: false, error: "Deleted invoices cannot be updated." });
+        return true;
+      }
       const actorRole = String(body.actorRole || "").trim();
       const prevStatus = String(currentInvoice.status || "");
       const nextStatus = String(body.status || currentInvoice.status || "");
@@ -788,6 +881,10 @@ async function handle(req, res, url) {
         return true;
       }
       const current = invoices[idx];
+      if (isInvoiceDeleted(current)) {
+        sendJson(res, 400, { ok: false, error: "Payment evidence cannot be uploaded for a deleted invoice." });
+        return true;
+      }
       if (isInvoiceFullyPaid(current)) {
         sendJson(res, 400, { ok: false, error: "This invoice is already fully paid." });
         return true;

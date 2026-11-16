@@ -28,7 +28,7 @@ function isBlockedRequesterRole(role) {
 function invoiceAllowsAmountChange(invoice) {
   if (!invoice || invoice.isWaveOff === true) return { ok: false, error: "Wave-off invoices cannot have their amount changed." };
   const status = String(invoice.status || "").trim();
-  if (status === "Wave-off Pending" || status === "Waived" || status === "Wave-off Rejected") {
+  if (status === "Deleted" || status === "Wave-off Pending" || status === "Waived" || status === "Wave-off Rejected") {
     return { ok: false, error: "Wave-off invoices cannot have their amount changed." };
   }
   if (status === "Verifying") {

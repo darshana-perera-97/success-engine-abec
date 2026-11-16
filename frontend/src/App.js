@@ -2681,6 +2681,7 @@ function App({ initialView = "dashboard" }) {
       goldLoansAcceptable: systemData.goldLoansAcceptable !== false,
       onCreateInvoice: handleCreateInvoice,
       onUpdateInvoice: handleUpdateInvoice,
+      onMergeInvoice: handleMergeInvoice,
       tasks,
       employees,
       onAddTasks: handleAddTasks,

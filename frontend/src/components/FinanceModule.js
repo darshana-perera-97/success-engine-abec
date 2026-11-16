@@ -1,18 +1,19 @@
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DollarSign, CheckCircle, Clock, FileText, Pencil, Plus, Upload, X, MessageCircle, Link2 } from "lucide-react";
+import { DollarSign, CheckCircle, Clock, FileText, Pencil, Plus, Upload, X, MessageCircle, Link2, Trash2 } from "lucide-react";
 import { Button } from "./Button";
 import { dt, DataTablePagination } from "./DataTable";
 import { useClientPagination } from "../hooks/usePagination";
 import { formatLKR, formatRawLKR } from "../utils";
 import {
+  canDeleteUnpaidInvoicePortalRole,
   canRequestInvoiceAmountChangePortalRole,
   canReviewInvoicePaymentPortalRole,
   canUploadInvoicePaymentEvidencePortalRole,
   isCounselorEquivalentAccountRole,
 } from "../roles";
 import { useExchangeRates } from "../useExchangeRates";
-import { getPaymentAccounts, uploadInvoicePaymentProof, getInvoicesByStudentId, resendInvoiceWhatsapp, getRefundRequests, createRefundRequest, getInvoiceAmountChangeRequests, createInvoiceAmountChangeRequest } from "../authApi";
+import { getPaymentAccounts, uploadInvoicePaymentProof, getInvoicesByStudentId, resendInvoiceWhatsapp, getRefundRequests, createRefundRequest, getInvoiceAmountChangeRequests, createInvoiceAmountChangeRequest, deleteUnpaidInvoice } from "../authApi";
 import { RefundRequestModal } from "./RefundRequestModal";
 import { InvoiceAmountChangeRequestModal } from "./InvoiceAmountChangeRequestModal";
 import { getLocalDateIso } from "./DatePicker";
@@ -26,6 +27,8 @@ import {
   invoiceApprovedPaid,
   invoiceBalanceDue,
   isInvoiceFullyPaid,
+  isInvoiceDeleted,
+  isUnpaidInvoiceDeletable,
   evidenceDisplayAmount,
   evidencePaymentKind,
   evidencePaymentKindLabel,
@@ -259,6 +262,7 @@ function invoiceLedgerAmount(inv) {
 
 function invoiceAllowsAmountChange(inv) {
   if (!inv || inv.isWaveOff) return false;
+  if (isInvoiceDeleted(inv)) return false;
   const status = String(inv?.status || "").trim();
   if (status === "Wave-off Pending" || status === "Waived" || status === "Wave-off Rejected") return false;
   if (status === "Verifying") return false;
@@ -343,6 +347,7 @@ const FinanceModule = ({
   paymentAccounts = [],
   onCreateInvoice,
   onUpdateInvoice,
+  onMergeInvoice,
   onNotify,
   openCreateInvoice,
   onOpenCreateInvoiceConsumed,
@@ -557,15 +562,16 @@ const FinanceModule = ({
     setIsCreateOpen(false);
     onOpenCreateInvoiceConsumed?.();
   }, [onOpenCreateInvoiceConsumed]);
-  const totalInvoiced = studentInvoices.reduce(
+  const activeInvoicesForTotals = studentInvoices.filter((inv) => !isInvoiceDeleted(inv));
+  const totalInvoiced = activeInvoicesForTotals.reduce(
     (acc, inv) => acc + invoiceLedgerAmount(inv) * (exchangeRates[inv.currency] || 1),
     0
   );
-  const totalPaid = studentInvoices.reduce(
+  const totalPaid = activeInvoicesForTotals.reduce(
     (acc, inv) => acc + invoiceApprovedPaid(inv) * (exchangeRates[inv.currency] || 1),
     0
   );
-  const totalPending = studentInvoices.reduce(
+  const totalPending = activeInvoicesForTotals.reduce(
     (acc, inv) => acc + invoiceBalanceDue(inv) * (exchangeRates[inv.currency] || 1),
     0
   );
@@ -707,6 +713,7 @@ const FinanceModule = ({
   const [evidenceModal, setEvidenceModal] = useState({ open: false, invoice: null, evidence: null, paidAmount: "", error: "", saving: false });
   const [isRejecting, setIsRejecting] = useState(false);
   const [resendingInvoiceId, setResendingInvoiceId] = useState("");
+  const [deletingInvoiceId, setDeletingInvoiceId] = useState("");
   const [whatsappNotification, setWhatsappNotification] = useState({ show: false, message: "" });
   const showWhatsappNotification = (message) => {
     setWhatsappNotification({ show: true, message });
@@ -1029,6 +1036,8 @@ const FinanceModule = ({
         return "bg-rose-50 text-rose-700 border-rose-200";
       case "Partially Paid":
         return "bg-violet-50 text-violet-700 border-violet-200";
+      case "Deleted":
+        return "bg-slate-100 text-slate-500 border-slate-300";
       default:
         return "bg-slate-50 text-slate-700 border-slate-200";
     }
@@ -1036,7 +1045,8 @@ const FinanceModule = ({
   const roleNorm = String(userRole || "").trim().toLowerCase();
   const isCounselorStaff = isCounselorEquivalentAccountRole(userRole);
   const isStaff =
-    ["admin", "manager", "team lead", "country coordinator"].includes(roleNorm) || isCounselorStaff;
+    ["admin", "manager", "team lead", "country coordinator", "accountant"].includes(roleNorm) || isCounselorStaff;
+  const canDeleteUnpaid = canDeleteUnpaidInvoicePortalRole(userRole);
   const openCreateInvoiceHandledRef = useRef(false);
   useEffect(() => {
     if (!openCreateInvoice || !isStaff) {
@@ -1114,11 +1124,43 @@ const FinanceModule = ({
   const closeEvidenceModal = () => setEvidenceModal({ open: false, invoice: null, evidence: null, paidAmount: "", error: "", saving: false });
   const canUploadForInvoice = (inv) => {
     if (!canUploadEvidence) return false;
+    if (isInvoiceDeleted(inv)) return false;
     if (inv?.isWaveOff) return false;
     const status = String(inv?.status || "").trim();
     if (status === "Wave-off Pending" || status === "Waived" || status === "Wave-off Rejected") return false;
     if (isInvoiceFullyPaid(inv)) return false;
     return invoiceBalanceDue(inv) > 0.009;
+  };
+  const handleDeleteUnpaidInvoice = async (invoice) => {
+    if (!invoice?.id || !canDeleteUnpaid || !isUnpaidInvoiceDeletable(invoice)) return;
+    const invoiceId = String(invoice.id).trim();
+    const confirmed = window.confirm(
+      `Delete unpaid invoice ${invoiceId}? It will remain visible as Deleted for counselors and all users.`
+    );
+    if (!confirmed) return;
+    setDeletingInvoiceId(invoiceId);
+    const actorName = String(
+      currentUser?.name || currentUser?.username || authenticatedUser?.username || authenticatedUser?.email || userRole || "Staff"
+    ).trim();
+    const result = await deleteUnpaidInvoice(invoiceId, {
+      actorRole: userRole,
+      actorId: String(currentUser?.id || authenticatedUser?.id || "").trim(),
+      actorName,
+    });
+    setDeletingInvoiceId("");
+    if (!result?.ok) {
+      onNotify?.("Delete failed", result?.error || "Could not delete invoice.", "error");
+      return;
+    }
+    const deleted = result.data;
+    setStudentInvoices((prev) => prev.map((inv) => (String(inv.id) === String(deleted.id) ? deleted : inv)));
+    onMergeInvoice?.(deleted);
+    setDetailsInvoice(deleted);
+    onNotify?.(
+      "Invoice deleted",
+      `Invoice ${deleted.id} was deleted and remains visible as Deleted.`,
+      "success"
+    );
   };
   const uploadableInvoices = studentInvoices.filter((inv) => canUploadForInvoice(inv));
   const selectedPaymentInvoices = uploadableInvoices.filter((inv) => selectedInvoiceIds.includes(String(inv.id)));
@@ -1416,7 +1458,7 @@ const FinanceModule = ({
             const balanceDue = invoiceBalanceDue(inv);
             const invoiceStatus = String(inv?.status || "—").trim() || "—";
             return /* @__PURE__ */ jsxs("tr", {
-              className: CLICKABLE_ROW_CLASS,
+              className: `${CLICKABLE_ROW_CLASS}${invoiceStatus === "Deleted" ? " opacity-70" : ""}`,
               onClick: () => handleOpenDetails(inv),
               onKeyDown: (event) => {
                 if (event.key === "Enter" || event.key === " ") {
@@ -1428,11 +1470,11 @@ const FinanceModule = ({
               role: "button",
               children: [
               /* @__PURE__ */ jsxs("td", { className: "px-4 py-3 font-medium text-slate-800", children: [
-                /* @__PURE__ */ jsx("div", { className: "truncate max-w-[240px]", children: inv.description || "Invoice" }),
+                /* @__PURE__ */ jsx("div", { className: `truncate max-w-[240px]${invoiceStatus === "Deleted" ? " line-through text-slate-500" : ""}`, children: inv.description || "Invoice" }),
                 /* @__PURE__ */ jsx("div", { className: "font-mono text-[11px] text-slate-400 mt-0.5", children: inv.id })
               ] }),
               /* @__PURE__ */ jsx("td", { className: "px-4 py-3", children: /* @__PURE__ */ jsx("span", { className: `inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold border whitespace-nowrap ${getStatusColor(invoiceStatus)}`, children: invoiceStatus }) }),
-              /* @__PURE__ */ jsx("td", { className: "px-4 py-3 font-mono text-slate-900 tabular-nums text-right", children: isInvoiceFullyPaid(inv) ? /* @__PURE__ */ jsx("span", { className: "text-xs font-semibold text-emerald-600", children: "Settled" }) : inv.isWaveOff && invoiceStatus === "Waived" ? /* @__PURE__ */ jsx("span", { className: "text-xs font-semibold text-teal-700", children: "Waived" }) : /* @__PURE__ */ jsxs("span", { className: "font-semibold text-amber-700", children: [
+              /* @__PURE__ */ jsx("td", { className: "px-4 py-3 font-mono text-slate-900 tabular-nums text-right", children: invoiceStatus === "Deleted" ? /* @__PURE__ */ jsx("span", { className: "text-xs font-semibold text-slate-500", children: "Deleted" }) : isInvoiceFullyPaid(inv) ? /* @__PURE__ */ jsx("span", { className: "text-xs font-semibold text-emerald-600", children: "Settled" }) : inv.isWaveOff && invoiceStatus === "Waived" ? /* @__PURE__ */ jsx("span", { className: "text-xs font-semibold text-teal-700", children: "Waived" }) : /* @__PURE__ */ jsxs("span", { className: "font-semibold text-amber-700", children: [
                 inv.currency,
                 " ",
                 balanceDue.toLocaleString()
@@ -1603,6 +1645,18 @@ const FinanceModule = ({
           /* @__PURE__ */ jsx("span", { className: "text-slate-500", children: "Created by: " }),
           /* @__PURE__ */ jsx("span", { className: "text-slate-800", children: detailsInvoice.createdByName })
         ] }) : null,
+        isInvoiceDeleted(detailsInvoice) ? /* @__PURE__ */ jsxs("div", { className: "rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1", children: [
+          /* @__PURE__ */ jsx("p", { className: "text-xs font-semibold uppercase text-slate-600", children: "Deleted" }),
+          /* @__PURE__ */ jsx("p", { className: "text-sm text-slate-800", children: detailsInvoice.deletedByName
+            ? `Deleted by ${detailsInvoice.deletedByName}${detailsInvoice.deletedByRole ? ` (${detailsInvoice.deletedByRole})` : ""}`
+            : "This unpaid invoice was deleted." }),
+          detailsInvoice.deletedAt ? /* @__PURE__ */ jsxs("p", { className: "text-xs text-slate-500", children: [
+            "Deleted on ",
+            String(detailsInvoice.deletedAt).includes("T")
+              ? String(detailsInvoice.deletedAt).split("T")[0]
+              : String(detailsInvoice.deletedAt).slice(0, 10)
+          ] }) : null
+        ] }) : null,
         /* @__PURE__ */ jsxs("p", { children: [
           /* @__PURE__ */ jsx("span", { className: "text-slate-500", children: "Invoiced: " }),
           /* @__PURE__ */ jsx("span", { className: "font-semibold text-slate-800", children: detailsInvoice.isWaveOff ? "Wave-off (no charge)" : /* @__PURE__ */ jsxs(Fragment, { children: [
@@ -1667,7 +1721,7 @@ const FinanceModule = ({
             ]
           }
         ) : null,
-        isStaff ? /* @__PURE__ */ jsx(
+        isStaff && !isInvoiceDeleted(detailsInvoice) ? /* @__PURE__ */ jsx(
           Button,
           {
             variant: "outline",
@@ -1675,6 +1729,19 @@ const FinanceModule = ({
             onClick: () => handleResendInvoiceWhatsapp(detailsInvoice),
             disabled: resendingInvoiceId === String(detailsInvoice.id),
             children: resendingInvoiceId === String(detailsInvoice.id) ? "Sending…" : "Resend WhatsApp"
+          }
+        ) : null,
+        canDeleteUnpaid && isUnpaidInvoiceDeletable(detailsInvoice) ? /* @__PURE__ */ jsxs(
+          Button,
+          {
+            variant: "outline",
+            className: "flex-1 min-w-[140px] border-rose-200 text-rose-700 hover:bg-rose-50",
+            onClick: () => handleDeleteUnpaidInvoice(detailsInvoice),
+            disabled: deletingInvoiceId === String(detailsInvoice.id),
+            children: [
+              /* @__PURE__ */ jsx(Trash2, { size: 14, className: "mr-1.5" }),
+              deletingInvoiceId === String(detailsInvoice.id) ? "Deleting…" : "Delete invoice"
+            ]
           }
         ) : null,
         /* @__PURE__ */ jsx(Button, { variant: "ghost", className: "flex-1", onClick: () => setIsDetailsModalOpen(false), children: "Close" })

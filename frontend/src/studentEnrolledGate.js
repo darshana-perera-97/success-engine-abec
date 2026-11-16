@@ -172,7 +172,7 @@ export function getMissingVisaPilotUploadLabels(student, countryConfig) {
 export function getUnpaidInvoicesForStudent(studentId, invoices) {
   const sid = String(studentId || "").trim();
   if (!sid) return [];
-  const settledStatuses = new Set(["Paid", "Waived", "Wave-off Rejected"]);
+  const settledStatuses = new Set(["Paid", "Waived", "Wave-off Rejected", "Deleted"]);
   return (invoices || []).filter((inv) => {
     if (String(inv.studentId || "") !== sid) return false;
     const status = String(inv.status || "").trim();

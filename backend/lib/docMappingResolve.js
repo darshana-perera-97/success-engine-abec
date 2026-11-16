@@ -282,7 +282,7 @@ function getEnrolledAdvanceBlockReasons(student, invoices, countryConfig) {
     );
   }
   const sid = String(student?.id || "").trim();
-  const settledStatuses = new Set(["Paid", "Waived", "Wave-off Rejected"]);
+  const settledStatuses = new Set(["Paid", "Waived", "Wave-off Rejected", "Deleted"]);
   const unpaid = (invoices || []).filter(
     (inv) => String(inv.studentId || "") === sid && !settledStatuses.has(String(inv.status || "").trim())
   );

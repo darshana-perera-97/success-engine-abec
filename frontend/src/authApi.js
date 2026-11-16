@@ -1205,6 +1205,23 @@ export async function updateInvoice(appointmentId, payload) {
   }
 }
 
+export async function deleteUnpaidInvoice(invoiceId, payload = {}) {
+  try {
+    const res = await fetch(`${API_BASE}/api/invoices/${encodeURIComponent(invoiceId)}/delete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok || !data.data) {
+      return { ok: false, error: data.error || "Failed to delete invoice." };
+    }
+    return { ok: true, data: data.data };
+  } catch {
+    return { ok: false, error: "Cannot reach invoice server. Please contact the Support team." };
+  }
+}
+
 export async function uploadInvoicePaymentProof(invoiceId, dataUrl, fileName, options = {}) {
   try {
     const payload = {};

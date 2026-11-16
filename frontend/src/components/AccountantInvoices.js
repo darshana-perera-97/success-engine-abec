@@ -1,13 +1,14 @@
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { DollarSign, X, ExternalLink, FileText } from "lucide-react";
+import { DollarSign, X, ExternalLink, FileText, Trash2 } from "lucide-react";
 import { Button } from "./Button";
 import { dt, DataTablePagination } from "./DataTable";
 import { useClientPagination } from "../hooks/usePagination";
 import { formatLKR } from "../utils";
 import { toAbsoluteAssetUrl } from "../apiConfig";
-import { invoiceApprovedPaid, invoiceBalanceDue, invoiceInvoicedAmount, evidencePaymentKind, evidencePaymentKindLabel, evidencePaymentKindClass } from "../invoicePaymentHelpers";
-import { getRefundRequests, markRefundRequestRefunded } from "../authApi";
+import { invoiceApprovedPaid, invoiceBalanceDue, invoiceInvoicedAmount, evidencePaymentKind, evidencePaymentKindLabel, evidencePaymentKindClass, isUnpaidInvoiceDeletable } from "../invoicePaymentHelpers";
+import { canDeleteUnpaidInvoicePortalRole } from "../roles";
+import { getRefundRequests, markRefundRequestRefunded, deleteUnpaidInvoice } from "../authApi";
 import { requestStatusBadgeClass, requestStatusLabel } from "../utils/studentDetailChangeRequests";
 
 const INVOICE_TABS = [
@@ -76,6 +77,8 @@ function statusBadgeClass(status) {
       return "bg-rose-50 text-rose-700 border-rose-200";
     case "Partially Paid":
       return "bg-violet-50 text-violet-700 border-violet-200";
+    case "Deleted":
+      return "bg-slate-100 text-slate-500 border-slate-300";
     default:
       return "bg-slate-50 text-slate-700 border-slate-200";
   }
@@ -257,8 +260,38 @@ const AccountantInvoices = ({
   } = useClientPagination(filteredRefundRows, invoicePaginationResetKey);
 
   const isBusy = (invId, action) => busyInvoiceId === invId && busyAction === action;
+  const canDeleteUnpaid = canDeleteUnpaidInvoicePortalRole(userRole);
 
   const awaitingAccountantReview = (inv) => String(inv?.status || "").trim() === "Verifying";
+
+  const handleDeleteUnpaid = async (inv) => {
+    if (!canDeleteUnpaid || !isUnpaidInvoiceDeletable(inv)) return;
+    const invoiceId = String(inv?.id || "").trim();
+    if (!invoiceId) return;
+    const confirmed = window.confirm(
+      `Delete unpaid invoice ${invoiceId}? It will remain visible as Deleted for counselors and all users.`
+    );
+    if (!confirmed) return;
+    setBusyInvoiceId(invoiceId);
+    setBusyAction("delete");
+    const result = await deleteUnpaidInvoice(invoiceId, {
+      actorRole: userRole,
+      actorId: String(currentUser?.id || "").trim(),
+      actorName: String(currentUser?.name || currentUser?.username || userRole || "Staff").trim(),
+    });
+    setBusyInvoiceId(null);
+    setBusyAction("");
+    if (!result?.ok) {
+      onNotify?.("Delete failed", result?.error || "Could not delete invoice.", "error");
+      return;
+    }
+    onSyncInvoice?.(result.data);
+    onNotify?.(
+      "Invoice deleted",
+      `Invoice ${result.data.id} was deleted and remains visible as Deleted.`,
+      "success"
+    );
+  };
 
   const openEvidenceModal = (inv) => {
     const claimed = inv?.paymentProofClaimedAmount;
@@ -592,6 +625,19 @@ const AccountantInvoices = ({
                                     children: isBusy(inv.id, "reject") ? "Rejecting…" : "Reject"
                                   })
                                 ] })
+                              : null,
+                            canDeleteUnpaid && isUnpaidInvoiceDeletable(inv)
+                              ? /* @__PURE__ */ jsxs(Button, {
+                                  size: "sm",
+                                  variant: "outline",
+                                  className: "text-xs h-8 border-rose-200 text-rose-700 hover:bg-rose-50",
+                                  disabled: isBusy(inv.id, "delete") || isBusy(inv.id, "approve") || isBusy(inv.id, "reject"),
+                                  onClick: () => handleDeleteUnpaid(inv),
+                                  children: [
+                                    /* @__PURE__ */ jsx(Trash2, { size: 12, className: "mr-1" }),
+                                    isBusy(inv.id, "delete") ? "Deleting…" : "Delete"
+                                  ]
+                                })
                               : null
                           ]
                         }) })
