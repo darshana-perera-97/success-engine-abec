@@ -61,6 +61,7 @@ const {
   validateStudentCounselorAssignment,
   promoteRemainingCounselorToPrimary,
   applyCounselorTransferHistory,
+  applyCounselorDetachTransfer,
 } = require("../services/studentCounselors");
 const {
   validateStudentBranchWhatsappMessengerUserId,
@@ -633,11 +634,21 @@ async function handle(req, res, url) {
           delete merged.branchWhatsappMessengerUserId;
         }
       }
+      const detachPreviousCounselor = Boolean(body?.detachPreviousCounselor);
+      const detachCounselorIdentities = Array.isArray(body?.detachCounselorIdentities)
+        ? body.detachCounselorIdentities
+        : [];
+      delete merged.detachPreviousCounselor;
+      delete merged.detachCounselorIdentities;
       const nextCounselor = String(merged?.counselor || "").trim();
       const nextCounselorNorm = nextCounselor.toLowerCase();
       const prevCounselorNorm = previousCounselor.toLowerCase();
       if (previousCounselor && previousCounselor !== nextCounselor) {
-        applyCounselorTransferHistory(previous, merged);
+        if (detachPreviousCounselor) {
+          applyCounselorDetachTransfer(previous, merged, detachCounselorIdentities);
+        } else {
+          applyCounselorTransferHistory(previous, merged);
+        }
         if (
           nextCounselor &&
           nextCounselorNorm !== "unassigned" &&
@@ -648,6 +659,7 @@ async function handle(req, res, url) {
             studentId,
             from: previousCounselor,
             to: nextCounselor,
+            detached: detachPreviousCounselor || undefined,
           });
         } else if (
           prevCounselorNorm &&
@@ -660,6 +672,8 @@ async function handle(req, res, url) {
             counselorId: previousCounselor,
           });
         }
+      } else if (detachPreviousCounselor) {
+        applyCounselorDetachTransfer(previous, merged, detachCounselorIdentities);
       }
       const previousInquiryCounselor = String(previous?.inquiryCounselorId || "").trim();
       const nextInquiryCounselor = String(merged?.inquiryCounselorId || "").trim();

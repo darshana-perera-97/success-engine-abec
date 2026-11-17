@@ -92,10 +92,61 @@ function applyCounselorTransferHistory(previous, merged) {
   return merged;
 }
 
+/**
+ * Bulk ownership transfer: keep the provided history and fully detach the
+ * counselor identities being transferred away (not retained as secondary).
+ */
+function applyCounselorDetachTransfer(previous, merged, detachIdentities = []) {
+  const previousCounselor = String(previous?.counselor || "").trim();
+  const nextCounselor = String(merged?.counselor || "").trim();
+  const nextCounselorNorm = nextCounselor.toLowerCase();
+  if (!isAssignedCounselorId(nextCounselor)) return merged;
+
+  const explicitDetach = (Array.isArray(detachIdentities) ? detachIdentities : [])
+    .map((id) => String(id || "").trim().toLowerCase())
+    .filter(Boolean);
+  // Only auto-detach previous primary when they are the counselor being moved away.
+  const detachNorms = new Set(
+    explicitDetach.length > 0
+      ? explicitDetach
+      : previousCounselor
+        ? [previousCounselor.toLowerCase()]
+        : []
+  );
+
+  const fromMerged = Array.isArray(merged?.counselorHistory) ? merged.counselorHistory : [];
+  const previousPrimary = previousCounselor;
+  const keepPreviousPrimaryAsSecondary =
+    isAssignedCounselorId(previousPrimary) &&
+    previousPrimary.toLowerCase() !== nextCounselorNorm &&
+    !detachNorms.has(previousPrimary.toLowerCase());
+
+  const nextHistory = [
+    ...fromMerged,
+    ...(keepPreviousPrimaryAsSecondary ? [previousPrimary] : []),
+  ]
+    .map((id) => String(id || "").trim())
+    .filter(
+      (id) =>
+        isAssignedCounselorId(id) &&
+        id.toLowerCase() !== nextCounselorNorm &&
+        !detachNorms.has(id.toLowerCase())
+    );
+
+  merged.counselorHistory = Array.from(new Set(nextHistory));
+
+  const inquiry = String(merged?.inquiryCounselorId || "").trim();
+  if (inquiry && detachNorms.has(inquiry.toLowerCase())) {
+    merged.inquiryCounselorId = "";
+  }
+  return merged;
+}
+
 module.exports = {
   getAssignedCounselorIds,
   validateStudentCounselorAssignment,
   promoteRemainingCounselorToPrimary,
   isCounselorStillLinkedOnStudent,
   applyCounselorTransferHistory,
+  applyCounselorDetachTransfer,
 };

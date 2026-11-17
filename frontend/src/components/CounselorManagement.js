@@ -1,5 +1,5 @@
 import { jsx, jsxs } from "react/jsx-runtime";
-import { useState, useMemo, useEffect, useRef } from "react";
+import { useState, useMemo, useEffect, useLayoutEffect, useRef } from "react";
 import { formatLKR, formatRawLKR, EXCHANGE_RATES } from "../utils";
 import { getAccounts, getBranches, getInvoices } from "../authApi";
 import { isCounselorEquivalentAccountRole } from "../roles";
@@ -68,6 +68,11 @@ const CounselorManagement = ({ students, employees, tasks, onTransferStudents, o
   const [selectedCounselorId, setSelectedCounselorId] = useState(null);
   const [searchTerm, setSearchTerm] = useState("");
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
+  const [isTransferring, setIsTransferring] = useState(false);
+  const [transferError, setTransferError] = useState("");
+  const [transferToSingleCounselor, setTransferToSingleCounselor] = useState(true);
+  const [studentTransferTargets, setStudentTransferTargets] = useState({});
+  const [retainedCounselorIds, setRetainedCounselorIds] = useState(() => new Set());
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isAddingCounselor, setIsAddingCounselor] = useState(false);
   const [addCounselorError, setAddCounselorError] = useState("");
@@ -129,6 +134,14 @@ const CounselorManagement = ({ students, employees, tasks, onTransferStudents, o
   useEffect(() => {
     setSelectedCounselorId(null);
   }, [resetSignal]);
+  useLayoutEffect(() => {
+    const mainScroll = document.querySelector("[data-main-scroll]");
+    if (mainScroll) {
+      mainScroll.scrollTop = 0;
+    } else {
+      window.scrollTo(0, 0);
+    }
+  }, [selectedCounselorId, resetSignal]);
   const handleAddCounselor = async (e) => {
     e.preventDefault();
     if (!newCounselor.name || !newCounselor.email || !newCounselor.branch || !newCounselor.password) return;
@@ -296,9 +309,13 @@ const CounselorManagement = ({ students, employees, tasks, onTransferStudents, o
         tasks: myTasks
       };
     }).filter(
-      (entry) => isCounselorEquivalentAccountRole(entry.role) || entry.metrics.activeStudents >= 1
+      (entry) =>
+        isCounselorEquivalentAccountRole(entry.role) ||
+        entry.metrics.activeStudents >= 1 ||
+        retainedCounselorIds.has(String(entry.id || "").trim()) ||
+        retainedCounselorIds.has(String(entry.accountId || "").trim())
     );
-  }, [accounts, students, employees, tasks, invoices, currentRole, authenticatedUserEmail, teamLeadOptions]);
+  }, [accounts, students, employees, tasks, invoices, currentRole, authenticatedUserEmail, teamLeadOptions, retainedCounselorIds]);
   const filteredCounselors = counselors.filter(
     (c) => c.name.toLowerCase().includes(searchTerm.toLowerCase()) || c.branch.toLowerCase().includes(searchTerm.toLowerCase())
   );
@@ -319,16 +336,130 @@ const CounselorManagement = ({ students, employees, tasks, onTransferStudents, o
         b.metrics.visaGranted - a.metrics.visaGranted
     )[0];
   }, [counselors]);
-  const handleTransfer = () => {
-    if (selectedCounselorId && targetCounselorId) {
-      onTransferStudents(selectedCounselorId, targetCounselorId);
-      setIsTransferModalOpen(false);
-      setTargetCounselorId("");
+  const openTransferModal = () => {
+    setTargetCounselorId("");
+    setTransferToSingleCounselor(true);
+    setStudentTransferTargets({});
+    setTransferError("");
+    setIsTransferModalOpen(true);
+  };
+  const resetTransferModalState = () => {
+    setIsTransferModalOpen(false);
+    setTargetCounselorId("");
+    setTransferToSingleCounselor(true);
+    setStudentTransferTargets({});
+    setTransferError("");
+  };
+  const closeTransferModal = () => {
+    if (isTransferring) return;
+    resetTransferModalState();
+  };
+  const collectCounselorIdentities = (entry) => {
+    const identities = [];
+    [
+      entry?.id,
+      entry?.accountId,
+      entry?.email,
+      entry?.username,
+      entry?.name
+    ].forEach((value) => {
+      const normalized = normalizeIdentity(value);
+      if (normalized) identities.push(normalized);
+    });
+    return identities;
+  };
+  const setStudentTargetCounselor = (studentId, counselorId) => {
+    const sid = String(studentId || "").trim();
+    if (!sid) return;
+    setStudentTransferTargets((prev) => ({ ...prev, [sid]: counselorId }));
+  };
+  const handleTransfer = async () => {
+    if (!selectedCounselorId || !onTransferStudents || isTransferring) return;
+    const source = counselors.find((c) => c.id === selectedCounselorId);
+    if (!source) {
+      setTransferError("Select a valid source counselor.");
+      return;
+    }
+    const sourceStudents = source.students || [];
+    if (sourceStudents.length === 0) {
+      setTransferError("This counselor has no students to transfer.");
+      return;
+    }
+    const destinationOptions = counselors.filter((c) => c.id !== source.id);
+    let bulkTargetId = "";
+    let bulkTargetName = "";
+    let assignments = [];
+    if (transferToSingleCounselor) {
+      if (!targetCounselorId) {
+        setTransferError("Select a destination counselor.");
+        return;
+      }
+      const target = destinationOptions.find((c) => c.id === targetCounselorId);
+      if (!target) {
+        setTransferError("Select a valid destination counselor.");
+        return;
+      }
+      bulkTargetId = target.id;
+      bulkTargetName = target.name;
+    } else {
+      const missing = sourceStudents.filter((student) => {
+        const sid = String(student.id || "").trim();
+        return !String(studentTransferTargets[sid] || "").trim();
+      });
+      if (missing.length > 0) {
+        setTransferError(`Assign a counselor for all students (${missing.length} remaining).`);
+        return;
+      }
+      assignments = sourceStudents.map((student) => {
+        const sid = String(student.id || "").trim();
+        const toId = String(studentTransferTargets[sid] || "").trim();
+        const target = destinationOptions.find((c) => c.id === toId);
+        return {
+          studentId: sid,
+          toCounselorId: toId,
+          toCounselorName: target?.name || "",
+        };
+      });
+    }
+    setTransferError("");
+    setIsTransferring(true);
+    try {
+      const result = await onTransferStudents(selectedCounselorId, bulkTargetId, {
+        fromIdentities: collectCounselorIdentities(source),
+        fromCounselorName: source.name,
+        toCounselorName: bulkTargetName,
+        studentIds: sourceStudents.map((s) => s.id).filter(Boolean),
+        assignments,
+      });
+      if (result && result.ok === false) {
+        setTransferError(
+          result.failed > 0
+            ? `${result.failed} student(s) could not be transferred. Try again.`
+            : "Transfer could not be completed. Check counselor selections."
+        );
+        return;
+      }
+      const keepIds = [
+        source.id,
+        source.accountId,
+        ...collectCounselorIdentities(source)
+      ].map((id) => String(id || "").trim()).filter(Boolean);
+      setRetainedCounselorIds((prev) => {
+        const next = new Set(prev);
+        keepIds.forEach((id) => next.add(id));
+        return next;
+      });
+      resetTransferModalState();
+      setSelectedCounselorId(null);
+    } catch {
+      setTransferError("Transfer failed. Please try again.");
+    } finally {
+      setIsTransferring(false);
     }
   };
   if (selectedCounselorId) {
     const counselor = counselors.find((c) => c.id === selectedCounselorId);
-    if (!counselor) return null;
+    if (counselor) {
     const funnelData = buildCounselorFunnelSeries(counselor.students);
     const pipelineHealth = buildPipelineHealthRows(counselor.students || [], resolveCountryDocConfig);
     const counselorCriticalTasks = counselor.tasks.filter(
@@ -394,56 +525,164 @@ const CounselorManagement = ({ students, employees, tasks, onTransferStudents, o
               " active students"
             ] })
           ] }),
-          /* @__PURE__ */ jsx("div", { className: "flex gap-2", children: /* @__PURE__ */ jsx(Button, { disabled: true, onClick: () => setIsTransferModalOpen(true), children: "Transfer" }) })
+          /* @__PURE__ */ jsx("div", { className: "flex gap-2", children: /* @__PURE__ */ jsx(Button, { disabled: counselor.metrics.activeStudents === 0, onClick: openTransferModal, children: "Transfer" }) })
         ] })
       ] }),
-      isTransferModalOpen && /* @__PURE__ */ jsx("div", { className: "fixed inset-0 z-50 overflow-y-auto overscroll-contain flex items-start justify-center py-8 px-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200", children: /* @__PURE__ */ jsxs("div", { className: "bg-white rounded-xl shadow-2xl w-full max-w-md border border-gray-100 scale-100 animate-in zoom-in-95 max-h-[90vh] overflow-y-auto my-auto", children: [
-        /* @__PURE__ */ jsxs("div", { className: "flex justify-between items-center p-5 border-b border-gray-100", children: [
+      isTransferModalOpen && /* @__PURE__ */ jsx("div", { className: "fixed inset-0 z-50 overflow-y-auto overscroll-contain flex items-start justify-center py-8 px-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200", children: /* @__PURE__ */ jsxs("div", { className: "bg-white rounded-xl shadow-2xl w-full max-w-2xl border border-gray-100 scale-100 animate-in zoom-in-95 max-h-[90vh] overflow-hidden my-auto flex flex-col", children: [
+        /* @__PURE__ */ jsxs("div", { className: "flex justify-between items-center p-5 border-b border-gray-100 bg-slate-50 flex-shrink-0", children: [
           /* @__PURE__ */ jsxs("div", { children: [
             /* @__PURE__ */ jsx("h3", { className: "font-semibold text-lg text-slate-900", children: "Transfer Students" }),
             /* @__PURE__ */ jsxs("p", { className: "text-xs text-slate-500 mt-1", children: [
-              "Reassign all students from ",
-              counselor.name
+              "Move students from ",
+              /* @__PURE__ */ jsx("span", { className: "font-semibold text-slate-700", children: counselor.name }),
+              transferToSingleCounselor ? " to one counselor, or untick to split across counselors" : " to different counselors"
             ] })
           ] }),
-          /* @__PURE__ */ jsx("button", { onClick: () => setIsTransferModalOpen(false), className: "text-slate-400 hover:text-slate-600 transition-colors", children: /* @__PURE__ */ jsx(X, { size: 20 }) })
+          /* @__PURE__ */ jsx("button", { onClick: closeTransferModal, disabled: isTransferring, className: "text-slate-400 hover:text-slate-600 transition-colors disabled:opacity-50", children: /* @__PURE__ */ jsx(X, { size: 20 }) })
         ] }),
-        /* @__PURE__ */ jsxs("div", { className: "p-5 space-y-4", children: [
+        /* @__PURE__ */ jsxs("div", { className: "p-5 space-y-5 overflow-y-auto flex-1 min-h-0", children: [
+          /* @__PURE__ */ jsxs("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-3", children: [
+            /* @__PURE__ */ jsxs("div", { className: "rounded-lg border border-slate-200 bg-slate-50 p-3", children: [
+              /* @__PURE__ */ jsx("p", { className: "text-[10px] font-bold uppercase tracking-wider text-slate-500", children: "Students" }),
+              /* @__PURE__ */ jsx("p", { className: "text-xl font-bold text-slate-900 mt-1", children: counselor.metrics.activeStudents })
+            ] }),
+            /* @__PURE__ */ jsxs("div", { className: "rounded-lg border border-slate-200 bg-slate-50 p-3", children: [
+              /* @__PURE__ */ jsx("p", { className: "text-[10px] font-bold uppercase tracking-wider text-slate-500", children: "Visa granted" }),
+              /* @__PURE__ */ jsx("p", { className: "text-xl font-bold text-emerald-700 mt-1", children: counselor.metrics.visaGranted })
+            ] }),
+            /* @__PURE__ */ jsxs("div", { className: "rounded-lg border border-slate-200 bg-slate-50 p-3", children: [
+              /* @__PURE__ */ jsx("p", { className: "text-[10px] font-bold uppercase tracking-wider text-slate-500", children: "Conversion" }),
+              /* @__PURE__ */ jsxs("p", { className: "text-xl font-bold text-slate-900 mt-1", children: [counselor.metrics.conversionRate, "%"] })
+            ] }),
+            /* @__PURE__ */ jsxs("div", { className: "rounded-lg border border-slate-200 bg-slate-50 p-3", children: [
+              /* @__PURE__ */ jsx("p", { className: "text-[10px] font-bold uppercase tracking-wider text-slate-500", children: "Capacity" }),
+              /* @__PURE__ */ jsxs("p", { className: `text-xl font-bold mt-1 ${counselor.metrics.capacityLoad > 90 ? "text-rose-600" : "text-slate-900"}`, children: [counselor.metrics.capacityLoad, "%"] })
+            ] })
+          ] }),
+          /* @__PURE__ */ jsxs("div", { className: "grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm", children: [
+            /* @__PURE__ */ jsxs("div", { className: "rounded-lg border border-gray-100 px-3 py-2", children: [
+              /* @__PURE__ */ jsx("span", { className: "text-slate-500 text-xs", children: "Revenue YTD" }),
+              /* @__PURE__ */ jsx("p", { className: "font-semibold text-slate-900", children: formatRawLKR(counselor.metrics.revenue) })
+            ] }),
+            /* @__PURE__ */ jsxs("div", { className: "rounded-lg border border-gray-100 px-3 py-2", children: [
+              /* @__PURE__ */ jsx("span", { className: "text-slate-500 text-xs", children: "SLA score" }),
+              /* @__PURE__ */ jsxs("p", { className: "font-semibold text-slate-900", children: [counselor.metrics.sla, "%"] })
+            ] }),
+            /* @__PURE__ */ jsxs("div", { className: "rounded-lg border border-gray-100 px-3 py-2", children: [
+              /* @__PURE__ */ jsx("span", { className: "text-slate-500 text-xs", children: "Critical tasks" }),
+              /* @__PURE__ */ jsx("p", { className: "font-semibold text-slate-900", children: counselor.metrics.criticalTasks })
+            ] })
+          ] }),
+          /* @__PURE__ */ jsxs("label", { className: "flex items-start gap-3 rounded-lg border border-indigo-100 bg-indigo-50/60 px-3 py-3 cursor-pointer", children: [
+            /* @__PURE__ */ jsx(
+              "input",
+              {
+                type: "checkbox",
+                className: "mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500",
+                checked: transferToSingleCounselor,
+                disabled: isTransferring,
+                onChange: (e) => {
+                  const checked = e.target.checked;
+                  setTransferToSingleCounselor(checked);
+                  setTransferError("");
+                  if (checked) setStudentTransferTargets({});
+                  else setTargetCounselorId("");
+                }
+              }
+            ),
+            /* @__PURE__ */ jsxs("span", { className: "min-w-0", children: [
+              /* @__PURE__ */ jsx("span", { className: "block text-sm font-semibold text-slate-900", children: "Transfer to a single counselor" }),
+              /* @__PURE__ */ jsx("span", { className: "block text-xs text-slate-600 mt-0.5", children: transferToSingleCounselor ? "All students will move to one selected counselor." : "Unticked: assign each student to a different counselor below." })
+            ] })
+          ] }),
           /* @__PURE__ */ jsxs("div", { children: [
-            /* @__PURE__ */ jsx("label", { className: "block text-sm font-medium text-slate-700 mb-1", children: "Select New Counselor" }),
+            /* @__PURE__ */ jsxs("div", { className: "flex items-center justify-between mb-2", children: [
+              /* @__PURE__ */ jsx("h4", { className: "text-sm font-semibold text-slate-900", children: transferToSingleCounselor ? "Students to transfer" : "Assign each student" }),
+              /* @__PURE__ */ jsxs("span", { className: "text-xs text-slate-500", children: [counselor.students.length, " total"] })
+            ] }),
+            /* @__PURE__ */ jsx("div", { className: `border border-gray-200 rounded-lg overflow-y-auto divide-y divide-gray-100 ${transferToSingleCounselor ? "max-h-48" : "max-h-64"}`, children: counselor.students.length === 0 ? /* @__PURE__ */ jsx("p", { className: "text-sm text-slate-400 italic p-4", children: "No students linked to this counselor." }) : counselor.students.map((student) => {
+              const sid = String(student.id || "").trim();
+              return /* @__PURE__ */ jsxs("div", { className: `flex gap-3 px-3 py-2.5 ${transferToSingleCounselor ? "items-center" : "items-start sm:items-center flex-col sm:flex-row"}`, children: [
+                /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-3 min-w-0 flex-1", children: [
+                  /* @__PURE__ */ jsx("div", { className: "w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center text-xs font-bold text-slate-500 shrink-0", children: String(student.name || "?").charAt(0) }),
+                  /* @__PURE__ */ jsxs("div", { className: "min-w-0 flex-1", children: [
+                    /* @__PURE__ */ jsx("p", { className: "text-sm font-medium text-slate-900 truncate", children: student.name || "Unnamed student" }),
+                    /* @__PURE__ */ jsxs("p", { className: "text-xs text-slate-500 truncate", children: [
+                      student.status || "—",
+                      student.country ? ` · ${student.country}` : "",
+                      student.branch ? ` · ${student.branch}` : ""
+                    ] })
+                  ] })
+                ] }),
+                transferToSingleCounselor ? /* @__PURE__ */ jsx("span", { className: "text-[10px] font-mono text-slate-400 shrink-0", children: student.id }) : /* @__PURE__ */ jsxs(
+                  "select",
+                  {
+                    className: "w-full sm:w-56 p-2 text-sm border border-gray-200 rounded-md focus:ring-1 focus:ring-indigo-500 outline-none disabled:bg-slate-50 shrink-0",
+                    value: studentTransferTargets[sid] || "",
+                    disabled: isTransferring,
+                    onChange: (e) => setStudentTargetCounselor(sid, e.target.value),
+                    children: [
+                      /* @__PURE__ */ jsx("option", { value: "", children: "Select counselor..." }),
+                      counselors.filter((c) => c.id !== counselor.id).map((c) => /* @__PURE__ */ jsxs("option", { value: c.id, children: [
+                        c.name,
+                        " · ",
+                        c.branch || "No branch"
+                      ] }, c.id))
+                    ]
+                  }
+                )
+              ] }, student.id);
+            }) })
+          ] }),
+          transferToSingleCounselor && /* @__PURE__ */ jsxs("div", { children: [
+            /* @__PURE__ */ jsx("label", { className: "block text-sm font-medium text-slate-700 mb-1", children: "Select new counselor" }),
             /* @__PURE__ */ jsxs(
               "select",
               {
-                className: "w-full p-2 text-sm border border-gray-200 rounded-md focus:ring-1 focus:ring-indigo-500 outline-none",
+                className: "w-full p-2.5 text-sm border border-gray-200 rounded-md focus:ring-1 focus:ring-indigo-500 outline-none disabled:bg-slate-50",
                 value: targetCounselorId,
+                disabled: isTransferring,
                 onChange: (e) => setTargetCounselorId(e.target.value),
                 children: [
                   /* @__PURE__ */ jsx("option", { value: "", children: "Select a counselor..." }),
                   counselors.filter((c) => c.id !== counselor.id).map((c) => /* @__PURE__ */ jsxs("option", { value: c.id, children: [
                     c.name,
+                    " · ",
+                    c.branch || "No branch",
                     " (",
                     c.metrics.activeStudents,
-                    " active students)"
+                    " students)"
                   ] }, c.id))
                 ]
               }
             )
           ] }),
+          transferError && /* @__PURE__ */ jsx("div", { className: "text-xs text-rose-700 bg-rose-50 border border-rose-100 rounded-lg px-3 py-2", children: transferError }),
           /* @__PURE__ */ jsxs("div", { className: "bg-amber-50 border border-amber-100 p-3 rounded-lg flex gap-3 items-start", children: [
             /* @__PURE__ */ jsx(AlertTriangle, { size: 16, className: "text-amber-600 shrink-0 mt-0.5" }),
             /* @__PURE__ */ jsxs("p", { className: "text-xs text-amber-800", children: [
               "This will transfer ",
               /* @__PURE__ */ jsxs("strong", { children: [
                 counselor.metrics.activeStudents,
-                " students"
+                " student",
+                counselor.metrics.activeStudents === 1 ? "" : "s"
               ] }),
-              " and all their associated tasks to the selected counselor. This action cannot be undone."
+              transferToSingleCounselor
+                ? " and their associated tasks to the selected counselor. "
+                : " to the counselors you assign per student. ",
+              counselor.name,
+              " will no longer have these students. This cannot be undone."
             ] })
-          ] }),
-          /* @__PURE__ */ jsxs("div", { className: "flex justify-end gap-2 pt-2", children: [
-            /* @__PURE__ */ jsx(Button, { variant: "ghost", onClick: () => setIsTransferModalOpen(false), children: "Cancel" }),
-            /* @__PURE__ */ jsx(Button, { disabled: !targetCounselorId, onClick: handleTransfer, children: "Confirm Transfer" })
           ] })
+        ] }),
+        /* @__PURE__ */ jsxs("div", { className: "flex justify-end gap-2 p-5 border-t border-gray-100 bg-white flex-shrink-0", children: [
+          /* @__PURE__ */ jsx(Button, { variant: "ghost", onClick: closeTransferModal, disabled: isTransferring, children: "Cancel" }),
+          /* @__PURE__ */ jsx(Button, {
+            disabled: isTransferring || counselor.metrics.activeStudents === 0 || (transferToSingleCounselor ? !targetCounselorId : counselor.students.some((s) => !String(studentTransferTargets[String(s.id || "").trim()] || "").trim())),
+            isLoading: isTransferring,
+            onClick: handleTransfer,
+            children: "Confirm Transfer"
+          })
         ] })
       ] }) }),
       /* @__PURE__ */ jsxs("div", { className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4", children: [
@@ -594,6 +833,7 @@ const CounselorManagement = ({ students, employees, tasks, onTransferStudents, o
         ] })
       ] })
     ] });
+    }
   }
   if (!counselorPageReady) {
     return /* @__PURE__ */ jsx(QuietPageSkeleton, {});

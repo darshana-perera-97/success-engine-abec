@@ -72,7 +72,7 @@ import {
 } from "./pipeline";
 import { normalizeInquirySource } from "./utils/inquirySource"
 import { normalizePreferredCourses, summarizePreferredCourses } from "./utils/preferredCourses";
-import { buildCounselorReassignPatch, buildAddSecondaryCounselorPatch } from "./studentContactHelpers";
+import { buildCounselorReassignPatch, buildCounselorBulkTransferPatch, buildAddSecondaryCounselorPatch } from "./studentContactHelpers";
 import {
   loadDismissedNotificationKeys,
   mergeDismissedNotificationKeys
@@ -1816,42 +1816,142 @@ function App({ initialView = "dashboard" }) {
       setSelectedStudent(savedStudent);
     }
   };
-  const handleTransferStudents = async (fromCounselorId, toCounselorId) => {
+  const handleTransferStudents = async (fromCounselorId, toCounselorId, options = {}) => {
     const fromId = String(fromCounselorId || "").trim();
-    const toId = String(toCounselorId || "").trim();
-    if (!fromId || !toId) return;
-    const toEmployee = employees.find((e) => String(e.id || "").trim() === toId);
-    const toName = String(toEmployee?.name || toEmployee?.username || "").trim();
-    const affectedStudents = (students || []).filter(
-      (s) => String(s.counselor || "").trim() === fromId
-    );
-    if (affectedStudents.length === 0) return;
+    if (!fromId) return { ok: false, transferred: 0, failed: 0 };
+    const fromIdentities = new Set();
+    const addIdentity = (value) => {
+      const normalized = String(value || "").trim().toLowerCase();
+      if (normalized) fromIdentities.add(normalized);
+    };
+    addIdentity(fromId);
+    (Array.isArray(options?.fromIdentities) ? options.fromIdentities : []).forEach(addIdentity);
+    const fromEmployee = employees.find((e) => {
+      const ids = [e.id, e.email, e.name, e.username].map((v) => String(v || "").trim().toLowerCase()).filter(Boolean);
+      return ids.some((id) => fromIdentities.has(id));
+    });
+    if (fromEmployee) {
+      [fromEmployee.id, fromEmployee.email, fromEmployee.name, fromEmployee.username].forEach(addIdentity);
+    }
 
-    setStudents((prev) => prev.map((s) => {
-      if (String(s.counselor || "").trim() !== fromId) return s;
-      const reassignPatch = buildCounselorReassignPatch(s, toId, toName, employees);
-      return reassignPatch ? { ...s, ...reassignPatch } : { ...s, counselor: toId, counselorName: toName || s.counselorName };
-    }));
-    setTasks((prev) => prev.map((t) => {
-      if (t.assigned_to.includes(fromId)) {
+    const assignmentList = Array.isArray(options?.assignments) ? options.assignments : [];
+    const assignmentByStudentId = new Map();
+    for (const entry of assignmentList) {
+      const studentId = String(entry?.studentId || "").trim();
+      const nextCounselorId = String(entry?.toCounselorId || "").trim();
+      if (!studentId || !nextCounselorId || nextCounselorId === fromId) continue;
+      assignmentByStudentId.set(studentId, {
+        toCounselorId: nextCounselorId,
+        toCounselorName: String(entry?.toCounselorName || "").trim(),
+      });
+    }
+
+    const defaultToId = String(toCounselorId || "").trim();
+    const defaultToEmployee = employees.find((e) => String(e.id || "").trim() === defaultToId);
+    const defaultToName =
+      String(options?.toCounselorName || "").trim() ||
+      String(defaultToEmployee?.name || defaultToEmployee?.username || "").trim();
+
+    const explicitStudentIds = new Set(
+      (Array.isArray(options?.studentIds) ? options.studentIds : [])
+        .map((id) => String(id || "").trim())
+        .filter(Boolean)
+    );
+    if (assignmentByStudentId.size > 0) {
+      for (const studentId of assignmentByStudentId.keys()) explicitStudentIds.add(studentId);
+    }
+
+    const affectedStudents = (students || []).filter((student) => {
+      const sid = String(student.id || "").trim();
+      if (explicitStudentIds.size > 0) return Boolean(sid && explicitStudentIds.has(sid));
+      return studentMatchesCounselorIdentitySet(student, fromIdentities);
+    });
+    if (affectedStudents.length === 0) {
+      addNotification("Nothing to transfer", "This counselor has no linked students.", "info");
+      return { ok: true, transferred: 0, failed: 0 };
+    }
+
+    const resolveTarget = (studentId) => {
+      const perStudent = assignmentByStudentId.get(String(studentId || "").trim());
+      if (perStudent?.toCounselorId) {
+        const emp = employees.find((e) => String(e.id || "").trim() === perStudent.toCounselorId);
         return {
-          ...t,
-          assigned_to: t.assigned_to.map((id) => id === fromId ? toId : id)
+          toId: perStudent.toCounselorId,
+          toName:
+            perStudent.toCounselorName ||
+            String(emp?.name || emp?.username || "").trim() ||
+            perStudent.toCounselorId,
         };
       }
-      return t;
+      if (!defaultToId || defaultToId === fromId) return null;
+      return { toId: defaultToId, toName: defaultToName || defaultToId };
+    };
+
+    const patchesById = new Map();
+    const targetByStudentId = new Map();
+    for (const student of affectedStudents) {
+      const sid = String(student.id || "").trim();
+      const target = resolveTarget(sid);
+      if (!target) continue;
+      const patch = buildCounselorBulkTransferPatch(
+        student,
+        fromIdentities,
+        target.toId,
+        target.toName,
+        employees
+      );
+      if (patch) {
+        patchesById.set(sid, patch);
+        targetByStudentId.set(sid, target);
+      }
+    }
+    if (patchesById.size === 0) {
+      addNotification("Nothing to transfer", "Select a destination counselor for each student.", "info");
+      return { ok: false, transferred: 0, failed: 0 };
+    }
+
+    setStudents((prev) => prev.map((s) => {
+      const patch = patchesById.get(String(s.id || "").trim());
+      if (!patch) return s;
+      const { detachPreviousCounselor: _detachFlag, ...localPatch } = patch;
+      return { ...s, ...localPatch };
+    }));
+    setTasks((prev) => prev.map((t) => {
+      const assigned = Array.isArray(t.assigned_to) ? t.assigned_to : [];
+      if (!assigned.some((id) => fromIdentities.has(String(id || "").trim().toLowerCase()))) return t;
+      const taskStudentId = String(t.student_id || t.studentId || "").trim();
+      const studentTarget = targetByStudentId.get(taskStudentId);
+      const fallbackTarget = defaultToId && defaultToId !== fromId ? defaultToId : "";
+      const nextAssignee = studentTarget?.toId || fallbackTarget;
+      if (!nextAssignee) return t;
+      return {
+        ...t,
+        assigned_to: assigned.map((id) =>
+          fromIdentities.has(String(id || "").trim().toLowerCase()) ? nextAssignee : id
+        )
+      };
     }));
 
-    const results = await Promise.all(
-      affectedStudents.map((student) =>
-        updateStudent(student.id, {
-          counselor: toId,
-          counselorName: toName || student.counselorName || "",
-        })
-      )
-    );
-    const failed = results.filter((result) => !result?.ok);
-    const savedStudents = results.filter((result) => result?.ok && result.data).map((result) => result.data);
+    const fromIdentityList = [...fromIdentities];
+    // Persist one student at a time — parallel PUTs race on the shared students file
+    // and only the last write survives (looks like “only one student transferred”).
+    const results = [];
+    for (const student of affectedStudents) {
+      const sid = String(student.id || "").trim();
+      const patch = patchesById.get(sid);
+      if (!patch) {
+        results.push({ ok: true, data: student, skipped: true });
+        continue;
+      }
+      const persisted = await updateStudent(student.id, {
+        ...patch,
+        detachCounselorIdentities: fromIdentityList,
+      });
+      results.push(persisted);
+    }
+    const attempted = results.filter((result) => !result?.skipped);
+    const failed = attempted.filter((result) => !result?.ok);
+    const savedStudents = attempted.filter((result) => result?.ok && result.data).map((result) => result.data);
     if (savedStudents.length > 0) {
       const savedById = new Map(savedStudents.map((student) => [String(student.id || "").trim(), student]));
       setStudents((prev) => prev.map((s) => savedById.get(String(s.id || "").trim()) || s));
@@ -1859,23 +1959,44 @@ function App({ initialView = "dashboard" }) {
         setSelectedStudent(savedById.get(String(selectedStudent.id || "").trim()));
       }
     }
+    const uniqueTargets = [...new Set([...targetByStudentId.values()].map((t) => t.toName || t.toId))];
     if (failed.length > 0) {
       addNotification(
         "Transfer incomplete",
         `${failed.length} student transfer(s) could not be saved. Refresh and try again.`,
         "error"
       );
+    } else {
+      addNotification(
+        "Students transferred",
+        uniqueTargets.length <= 1
+          ? `${savedStudents.length} student(s) moved to ${uniqueTargets[0] || defaultToName || "new counselor"}.`
+          : `${savedStudents.length} student(s) reassigned across ${uniqueTargets.length} counselors.`,
+        "success"
+      );
     }
 
-    const fromName = employees.find((e) => e.id === fromId)?.name || fromId;
-    const toDisplayName = toName || employees.find((e) => e.id === toId)?.name || toId;
+    const fromName =
+      String(options?.fromCounselorName || "").trim() ||
+      fromEmployee?.name ||
+      fromEmployee?.username ||
+      fromId;
+    const toDisplayName =
+      uniqueTargets.length <= 1
+        ? uniqueTargets[0] || defaultToName || defaultToId || "multiple counselors"
+        : `${uniqueTargets.length} counselors`;
     handleAddActivity({
       user: currentUser?.name || "System",
       role: currentRole,
       action: "transferred students",
-      target: `from ${fromName} to ${toDisplayName}`,
+      target: `from ${fromName} to ${toDisplayName} (${savedStudents.length})`,
       type: "system"
     });
+    return {
+      ok: failed.length === 0,
+      transferred: savedStudents.length,
+      failed: failed.length,
+    };
   };
   const handleAddCounselor = async (payload) => {
     const email = String(payload?.email || "").trim().toLowerCase();

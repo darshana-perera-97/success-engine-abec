@@ -129,6 +129,72 @@ export function buildCounselorReassignPatch(student, nextCounselorId, nextCounse
   };
 }
 
+/**
+ * Bulk ownership transfer: assign students to a new primary counselor and fully
+ * detach the previous counselor so they no longer appear in that counselor's list.
+ * fromCounselorIdentities should include all id/email variants used for matching.
+ */
+export function buildCounselorBulkTransferPatch(
+  student,
+  fromCounselorIdentities,
+  toCounselorId,
+  toCounselorName = "",
+  employees = []
+) {
+  const toId = String(toCounselorId || "").trim();
+  if (!toId || !isAssignedCounselorId(toId)) return null;
+
+  const fromNorms = new Set();
+  const rawIdentities = Array.isArray(fromCounselorIdentities)
+    ? fromCounselorIdentities
+    : fromCounselorIdentities instanceof Set
+      ? [...fromCounselorIdentities]
+      : [];
+  for (const identity of rawIdentities) {
+    const norm = String(identity || "").trim().toLowerCase();
+    if (norm) fromNorms.add(norm);
+  }
+  if (fromNorms.size === 0) return null;
+
+  const isFrom = (value) => fromNorms.has(String(value || "").trim().toLowerCase());
+  const toNorm = toId.toLowerCase();
+  if (isFrom(toId)) return null;
+
+  const resolvedName =
+    String(toCounselorName || "").trim() ||
+    resolveCounselorDisplayName(toId, employees) ||
+    String(student?.counselorName || "").trim();
+
+  const history = Array.isArray(student?.counselorHistory)
+    ? student.counselorHistory.map((entry) => String(entry || "").trim()).filter(Boolean)
+    : [];
+  const primary = String(student?.counselor || "").trim();
+  const nextHistory = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pushHistory = (id) => {
+    const sid = String(id || "").trim();
+    if (!isAssignedCounselorId(sid)) return;
+    const norm = sid.toLowerCase();
+    if (isFrom(sid) || norm === toNorm || seen.has(norm)) return;
+    seen.add(norm);
+    nextHistory.push(sid);
+  };
+  for (const entry of history) pushHistory(entry);
+  if (isAssignedCounselorId(primary) && !isFrom(primary)) pushHistory(primary);
+
+  const inquiry = String(student?.inquiryCounselorId || "").trim();
+  const patch = {
+    counselor: toId,
+    counselorName: resolvedName,
+    counselorHistory: nextHistory,
+    detachPreviousCounselor: true,
+  };
+  if (isFrom(inquiry)) {
+    patch.inquiryCounselorId = "";
+  }
+  return patch;
+}
+
 export function isCounselorLinkedOnStudent(student, counselorId) {
   const norm = String(counselorId || "").trim().toLowerCase();
   if (!norm) return false;
