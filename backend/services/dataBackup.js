@@ -1,11 +1,14 @@
 const { spawn, execFile } = require("child_process");
 const { createReadStream } = require("fs");
 const fs = require("fs/promises");
+const os = require("os");
 const path = require("path");
 const { pipeline } = require("stream/promises");
 const { Transform, Writable } = require("stream");
 const zlib = require("zlib");
 const { DATA_DIR } = require("../config");
+const { atomicWriteFile, withFileLock } = require("../lib/fileUtils");
+const { clearJsonCache } = require("../lib/jsonCache");
 
 const BACKUPS_DIR = path.join(__dirname, "..", "backups");
 const EXCLUDED_BACKUP_DIR = "whatsapp-connections";
@@ -14,6 +17,85 @@ const ZIP32_MAX = 0xffffffff;
 
 let zipCliPromise = null;
 let activeJob = null;
+let restoreInProgress = false;
+
+const MAX_RESTORE_JSON_FILE_BYTES = 256 * 1024 * 1024;
+const MAX_RESTORE_JSON_TOTAL_BYTES = 1024 * 1024 * 1024;
+const MAX_RESTORE_JSON_FILES = 5000;
+
+const EXTRACT_JSON_SCRIPT = `
+import os, stat, sys, zipfile
+
+MAX_FILE = int(sys.argv[3])
+MAX_TOTAL = int(sys.argv[4])
+MAX_COUNT = int(sys.argv[5])
+EXCLUDED = "whatsapp-connections"
+
+zip_path, dest = sys.argv[1], sys.argv[2]
+dest_root = os.path.realpath(dest)
+total = 0
+count = 0
+
+def fail(message):
+    sys.stderr.write(message)
+    raise SystemExit(1)
+
+try:
+    zf = zipfile.ZipFile(zip_path)
+except zipfile.BadZipFile:
+    fail("The uploaded file is not a valid zip archive.")
+
+with zf:
+    for info in zf.infolist():
+        if info.flag_bits & 0x1:
+            fail("Encrypted zip files cannot be restored.")
+        raw_name = info.filename.replace("\\\\", "/")
+        if not raw_name or raw_name.endswith("/"):
+            continue
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if mode and stat.S_ISLNK(mode):
+            continue
+        parts = []
+        unsafe = False
+        for part in raw_name.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                unsafe = True
+                break
+            parts.append(part)
+        if unsafe:
+            fail("The backup contains an unsafe path.")
+        if not parts or not parts[-1].lower().endswith(".json"):
+            continue
+        if parts[0] == EXCLUDED or "__MACOSX" in parts:
+            continue
+        size = int(info.file_size or 0)
+        if size > MAX_FILE:
+            fail("A JSON file in the backup is too large: " + "/".join(parts))
+        total += max(size, 0)
+        if total > MAX_TOTAL:
+            fail("The JSON files in this backup are too large to restore.")
+        count += 1
+        if count > MAX_COUNT:
+            fail("The backup contains too many JSON files.")
+        target = os.path.realpath(os.path.join(dest_root, *parts))
+        if target != dest_root and not target.startswith(dest_root + os.sep):
+            fail("The backup contains an unsafe path.")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        remaining = MAX_FILE
+        with zf.open(info, "r") as src, open(target, "wb") as out:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                if remaining < 0:
+                    fail("A JSON file in the backup is too large: " + "/".join(parts))
+                out.write(chunk)
+
+print(count)
+`;
 
 function backupError(message, status = 500) {
   const error = new Error(message);
@@ -838,7 +920,14 @@ async function runBackupJob(job) {
   }
 }
 
+function assertNotRestoring() {
+  if (restoreInProgress) {
+    throw backupError("A restore is in progress. Wait for it to finish before creating a backup.", 409);
+  }
+}
+
 function startBackup() {
+  assertNotRestoring();
   if (activeJob && (activeJob.status === "preparing" || activeJob.status === "running")) {
     const error = backupError("A backup is already in progress.", 409);
     error.job = describeJob(activeJob);
@@ -868,6 +957,143 @@ function startBackup() {
   return describeJob(job);
 }
 
+function runProcess(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { timeout: 10 * 60 * 1000, maxBuffer: 1024 * 1024, ...options }, (error, stdout, stderr) => {
+      if (error) {
+        error.stderr = String(stderr || "").trim();
+        error.stdout = String(stdout || "");
+        reject(error);
+        return;
+      }
+      resolve({ stdout: String(stdout || ""), stderr: String(stderr || "").trim() });
+    });
+  });
+}
+
+async function extractJsonWithPython(zipPath, destDir) {
+  const scriptPath = path.join(destDir, ".extract-json.py");
+  await fs.writeFile(scriptPath, EXTRACT_JSON_SCRIPT, "utf8");
+  const args = [
+    scriptPath,
+    zipPath,
+    destDir,
+    String(MAX_RESTORE_JSON_FILE_BYTES),
+    String(MAX_RESTORE_JSON_TOTAL_BYTES),
+    String(MAX_RESTORE_JSON_FILES),
+  ];
+  let lastError = null;
+  for (const command of ["python3", "python"]) {
+    try {
+      const result = await runProcess(command, args);
+      return Number(result.stdout.trim()) || 0;
+    } catch (error) {
+      if (error && error.code === "ENOENT") {
+        lastError = error;
+        continue;
+      }
+      const message = error?.stderr || error?.message || "Could not read the backup archive.";
+      throw backupError(message, /not a valid zip|unsafe path|too large|too many|Encrypted/i.test(message) ? 400 : 500);
+    }
+  }
+  throw lastError || backupError("Python is required to restore a backup.");
+}
+
+function isSafeJsonRel(rel) {
+  const parts = String(rel || "").replace(/\\/g, "/").split("/").filter(Boolean);
+  if (!parts.length || parts.some((part) => part === "." || part === "..")) return false;
+  if (parts[0] === EXCLUDED_BACKUP_DIR || parts.includes("__MACOSX")) return false;
+  return parts[parts.length - 1].toLowerCase().endsWith(".json");
+}
+
+function resolveInsideDir(rootDir, rel) {
+  if (!isSafeJsonRel(rel)) {
+    throw backupError("The backup contains an unsafe path.", 400);
+  }
+  const root = path.resolve(rootDir);
+  const full = path.resolve(root, ...rel.split("/"));
+  const relative = path.relative(root, full);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw backupError("The backup contains an unsafe path.", 400);
+  }
+  return full;
+}
+
+async function collectExtractedJson(dir, prefix, out) {
+  const names = await fs.readdir(dir);
+  for (const name of names) {
+    if (name === ".extract-json.py") continue;
+    const full = path.join(dir, name);
+    const rel = prefix ? `${prefix}/${name}` : name;
+    const stat = await fs.lstat(full);
+    if (stat.isSymbolicLink()) continue;
+    if (stat.isDirectory()) {
+      await collectExtractedJson(full, rel, out);
+      continue;
+    }
+    if (stat.isFile() && isSafeJsonRel(rel)) out.push({ full, rel });
+  }
+}
+
+async function restoreJsonFromZip(zipPath, targetDir = DATA_DIR) {
+  if (restoreInProgress) {
+    throw backupError("A restore is already in progress.", 409);
+  }
+  if (activeJob && (activeJob.status === "preparing" || activeJob.status === "running")) {
+    throw backupError("A backup is still running. Wait for it to finish before restoring.", 409);
+  }
+  restoreInProgress = true;
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "data-restore-"));
+  try {
+    let header;
+    const handle = await fs.open(zipPath, "r");
+    try {
+      header = Buffer.alloc(2);
+      await handle.read(header, 0, 2, 0);
+    } finally {
+      await handle.close();
+    }
+    if (header[0] !== 0x50 || header[1] !== 0x4b) {
+      throw backupError("The uploaded file is not a valid zip archive.", 400);
+    }
+
+    await extractJsonWithPython(zipPath, scratch);
+    const extracted = [];
+    await collectExtractedJson(scratch, "", extracted);
+    if (!extracted.length) {
+      throw backupError("This backup does not contain any JSON files.", 400);
+    }
+
+    const pending = [];
+    for (const file of extracted) {
+      const target = resolveInsideDir(targetDir, file.rel);
+      const raw = await fs.readFile(file.full);
+      if (raw.length > MAX_RESTORE_JSON_FILE_BYTES) {
+        throw backupError(`A JSON file in the backup is too large: ${file.rel}`, 400);
+      }
+      const text = raw.toString("utf8").replace(/^\uFEFF/, "");
+      try {
+        JSON.parse(text);
+      } catch {
+        throw backupError(`Invalid JSON in ${file.rel}. Nothing was changed.`, 400);
+      }
+      pending.push({ target, text });
+    }
+
+    const restored = [];
+    for (const file of pending) {
+      await withFileLock(file.target, () => atomicWriteFile(file.target, file.text));
+      restored.push(path.relative(path.resolve(targetDir), file.target).split(path.sep).join("/"));
+    }
+    clearJsonCache();
+    restored.sort((a, b) => a.localeCompare(b));
+    return { count: restored.length, files: restored };
+  } finally {
+    restoreInProgress = false;
+    await fs.rm(scratch, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function deleteBackup(name) {
   const full = resolveBackupPath(name);
   try {
@@ -889,5 +1115,6 @@ module.exports = {
   startBackup,
   getBackupJob,
   deleteBackup,
+  restoreJsonFromZip,
   zipDirectory,
 };

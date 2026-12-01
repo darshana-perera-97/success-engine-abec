@@ -2725,6 +2725,24 @@ export async function downloadBackup(name, sizeBytes) {
   }
 }
 
+export async function restoreBackup(file) {
+  if (!file) return { ok: false, error: "Choose a backup zip file." };
+  try {
+    const res = await fetch(`${API_BASE}/api/backups/restore`, {
+      method: "POST",
+      headers: { "Content-Type": "application/zip" },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || "Failed to restore backup." };
+    }
+    return { ok: true, count: Number(data.count) || 0, files: Array.isArray(data.files) ? data.files : [] };
+  } catch {
+    return { ok: false, error: "Cannot reach the server." };
+  }
+}
+
 export async function decideInvoiceAmountChangeRequest(requestId, payload) {
   const id = String(requestId || "").trim();
   if (!id) return { ok: false, error: "Request id is required." };

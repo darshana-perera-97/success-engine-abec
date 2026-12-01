@@ -1,7 +1,12 @@
-const { createReadStream } = require("fs");
-const { corsHeaders, sendJson } = require("../lib/httpUtils");
-const { deleteBackup, getBackupJob, listBackups, resolveBackupPath, startBackup } = require("../services/dataBackup");
+const crypto = require("crypto");
+const { createReadStream, createWriteStream } = require("fs");
 const fs = require("fs/promises");
+const os = require("os");
+const path = require("path");
+const { corsHeaders, sendJson } = require("../lib/httpUtils");
+const { deleteBackup, getBackupJob, listBackups, resolveBackupPath, restoreJsonFromZip, startBackup } = require("../services/dataBackup");
+
+const MAX_RESTORE_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
 
 function backupNameFromPath(pathname) {
   const prefix = "/api/backups/";
@@ -44,6 +49,52 @@ async function sendBackupFile(res, name) {
   createReadStream(full).pipe(res);
 }
 
+function saveUploadedZip(req) {
+  return new Promise((resolve, reject) => {
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > MAX_RESTORE_UPLOAD_BYTES) {
+      const error = new Error("Backup file is too large. The limit is 2 GB.");
+      error.status = 413;
+      reject(error);
+      return;
+    }
+    const tmp = path.join(os.tmpdir(), `data-restore-upload-${crypto.randomBytes(8).toString("hex")}.zip`);
+    const out = createWriteStream(tmp);
+    let received = 0;
+    let failed = false;
+    const fail = (error) => {
+      if (failed) return;
+      failed = true;
+      req.unpipe(out);
+      out.destroy();
+      fs.unlink(tmp).catch(() => {});
+      reject(error);
+    };
+    req.on("data", (chunk) => {
+      received += chunk.length;
+      if (received > MAX_RESTORE_UPLOAD_BYTES) {
+        const error = new Error("Backup file is too large. The limit is 2 GB.");
+        error.status = 413;
+        req.destroy();
+        fail(error);
+      }
+    });
+    req.on("error", (error) => fail(error));
+    out.on("error", (error) => fail(error));
+    out.on("finish", () => {
+      if (failed) return;
+      if (received < 22) {
+        const error = new Error("Choose a backup zip file.");
+        error.status = 400;
+        fail(error);
+        return;
+      }
+      resolve(tmp);
+    });
+    req.pipe(out);
+  });
+}
+
 async function handle(req, res, url) {
   if (url.pathname === "/api/backups" && req.method === "GET") {
     try {
@@ -66,6 +117,21 @@ async function handle(req, res, url) {
         error: error?.message || "Failed to create backup.",
         job: error?.job || getBackupJob(),
       });
+    }
+    return true;
+  }
+
+  if (url.pathname === "/api/backups/restore" && req.method === "POST") {
+    if (req.socket) req.socket.setTimeout(30 * 60 * 1000);
+    let zipPath = "";
+    try {
+      zipPath = await saveUploadedZip(req);
+      const result = await restoreJsonFromZip(zipPath);
+      sendJson(res, 200, { ok: true, count: result.count, files: result.files });
+    } catch (error) {
+      sendBackupError(res, error, "Failed to restore backup.");
+    } finally {
+      if (zipPath) await fs.unlink(zipPath).catch(() => {});
     }
     return true;
   }

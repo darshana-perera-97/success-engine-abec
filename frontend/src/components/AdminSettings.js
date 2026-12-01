@@ -1,8 +1,8 @@
 import { jsx, jsxs } from "react/jsx-runtime";
-import { useEffect, useMemo, useState } from "react";
-import { Archive, Download, Globe, Save, Settings, Landmark, Trash2, Wallet, MessageSquare } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Archive, Download, Globe, Save, Settings, Landmark, Trash2, Upload, Wallet, MessageSquare } from "lucide-react";
 import { Button } from "./Button";
-import { createBackup, createCountry, createPaymentAccount, deleteBackup, deleteCountry, deletePaymentAccount, downloadBackup, getBackups, getBranches, getCountries, getPaymentAccounts, updateBranchCountries } from "../authApi";
+import { createBackup, createCountry, createPaymentAccount, deleteBackup, deleteCountry, deletePaymentAccount, downloadBackup, getBackups, getBranches, getCountries, getPaymentAccounts, restoreBackup, updateBranchCountries } from "../authApi";
 import { getStoredBranchCountries } from "../utils/branchCountries";
 import { TableSkeletonRows } from "./LoadingPlaceholder";
 import { dt, DataTablePagination } from "./DataTable";
@@ -125,6 +125,11 @@ const AdminSettings = ({ meetingSettings, onSaveMeetingSettings, systemData, onS
   const [backupSuccess, setBackupSuccess] = useState("");
   const [downloadingBackupName, setDownloadingBackupName] = useState("");
   const [deletingBackupName, setDeletingBackupName] = useState("");
+  const [restoreFile, setRestoreFile] = useState(null);
+  const [restoreError, setRestoreError] = useState("");
+  const [restoreSuccess, setRestoreSuccess] = useState("");
+  const [isRestoring, setIsRestoring] = useState(false);
+  const restoreInputRef = useRef(null);
   const backupRunning = backupJob?.status === "preparing" || backupJob?.status === "running";
   const [backupClock, setBackupClock] = useState(() => Date.now());
 
@@ -979,6 +984,64 @@ const AdminSettings = ({ meetingSettings, onSaveMeetingSettings, systemData, onS
           className: "border-t-0 bg-white",
         }) : null
       ] })
+    ] }),
+    /* @__PURE__ */ jsxs("div", { className: "bg-white border border-gray-200 rounded-xl shadow-sm p-5 space-y-4", children: [
+      /* @__PURE__ */ jsxs("div", { className: "space-y-1", children: [
+        /* @__PURE__ */ jsxs("div", { className: "flex items-center gap-2", children: [
+          /* @__PURE__ */ jsx(Upload, { size: 18, className: "text-slate-600" }),
+          /* @__PURE__ */ jsx("h3", { className: "text-base font-semibold text-slate-900", children: "Restore" })
+        ] }),
+        /* @__PURE__ */ jsx("p", { className: "text-xs text-slate-500 max-w-2xl", children: "Upload a backup zip. After you confirm, JSON files on the server are replaced with the JSON files from that zip. Other files, including WhatsApp connection files, are left unchanged." })
+      ] }),
+      restoreError ? /* @__PURE__ */ jsx("div", { className: "text-xs text-rose-700 bg-rose-50 border border-rose-100 rounded-lg px-3 py-2", children: restoreError }) : null,
+      restoreSuccess ? /* @__PURE__ */ jsx("div", { className: "text-xs text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-lg px-3 py-2", children: restoreSuccess }) : null,
+      /* @__PURE__ */ jsxs("div", { className: "flex flex-col gap-3 sm:flex-row sm:items-center max-w-3xl", children: [
+        /* @__PURE__ */ jsx("input", {
+          ref: restoreInputRef,
+          type: "file",
+          accept: ".zip,application/zip",
+          disabled: isRestoring || backupRunning,
+          className: "block w-full text-sm text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:text-sm file:font-semibold file:text-slate-800 hover:file:bg-slate-200",
+          onChange: (event) => {
+            setRestoreError("");
+            setRestoreSuccess("");
+            setRestoreFile(event.target.files?.[0] || null);
+          }
+        }),
+        /* @__PURE__ */ jsx(Button, {
+          type: "button",
+          variant: "danger",
+          isLoading: isRestoring,
+          disabled: isRestoring || backupRunning || !restoreFile,
+          onClick: async () => {
+            const file = restoreFile;
+            if (!file) {
+              setRestoreError("Choose a backup zip file.");
+              return;
+            }
+            if (!String(file.name || "").toLowerCase().endsWith(".zip")) {
+              setRestoreError("Choose a .zip backup file.");
+              return;
+            }
+            const confirmed = window.confirm(`Replace the current JSON data files with the JSON files from "${file.name}"?\n\nThis overwrites students, invoices, settings, and other JSON data on the server. Other files stay as they are. This cannot be undone.`);
+            if (!confirmed) return;
+            setRestoreError("");
+            setRestoreSuccess("");
+            setIsRestoring(true);
+            const result = await restoreBackup(file);
+            if (!result.ok) {
+              setIsRestoring(false);
+              setRestoreError(result.error || "Failed to restore backup.");
+              return;
+            }
+            const count = result.count || 0;
+            setRestoreSuccess(`Restored ${count} JSON file${count === 1 ? "" : "s"}. Reloading…`);
+            window.setTimeout(() => window.location.reload(), 900);
+          },
+          children: "Restore JSON files"
+        })
+      ] }),
+      restoreFile ? /* @__PURE__ */ jsx("p", { className: "text-xs text-slate-500", children: `${restoreFile.name} · ${formatBackupSize(restoreFile.size)}` }) : null
     ] })
   ] });
 };
