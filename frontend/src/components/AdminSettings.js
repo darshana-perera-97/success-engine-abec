@@ -1,6 +1,6 @@
 import { jsx, jsxs } from "react/jsx-runtime";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, Download, Globe, Save, Settings, Landmark, Trash2, Upload, Wallet, MessageSquare } from "lucide-react";
+import { Archive, Check, Download, Globe, Loader2, Save, Settings, Landmark, Trash2, Upload, Wallet, MessageSquare } from "lucide-react";
 import { Button } from "./Button";
 import { createBackup, createCountry, createPaymentAccount, deleteBackup, deleteCountry, deletePaymentAccount, downloadBackup, getBackups, getBranches, getCountries, getPaymentAccounts, restoreBackup, updateBranchCountries } from "../authApi";
 import { getStoredBranchCountries } from "../utils/branchCountries";
@@ -51,6 +51,117 @@ function formatEta(seconds) {
   const rest = minutes % 60;
   if (!rest) return hours === 1 ? "About 1 hour remaining" : `About ${hours} hours remaining`;
   return `About ${hours} hr ${rest} min remaining`;
+}
+
+const RESTORE_STEP_ORDER = ["upload", "check", "extract", "validate", "write"];
+const RESTORE_STEP_LABELS = {
+  upload: "Upload backup",
+  check: "Check the archive",
+  extract: "Read JSON files",
+  validate: "Check JSON files",
+  write: "Replace JSON files"
+};
+
+function emptyRestoreProgress(totalBytes) {
+  return {
+    uploadPercent: 0,
+    uploadLoaded: 0,
+    uploadTotal: totalBytes || 0,
+    activeStep: "upload",
+    failedStep: "",
+    done: false,
+    current: 0,
+    total: 0,
+    file: ""
+  };
+}
+
+function applyRestoreProgress(prev, event) {
+  const base = prev || emptyRestoreProgress();
+  if (event.phase === "upload" || event.step === "upload") {
+    if (base.activeStep && base.activeStep !== "upload") return base;
+    return {
+      ...base,
+      activeStep: "upload",
+      failedStep: "",
+      done: false,
+      uploadPercent: Number(event.percent) || 0,
+      uploadLoaded: Number(event.loaded) || 0,
+      uploadTotal: Number(event.total) || base.uploadTotal || 0,
+      file: ""
+    };
+  }
+  if (event.step === "error" || event.ok === false) {
+    return {
+      ...base,
+      failedStep: event.failedStep || base.activeStep || "check",
+      done: false,
+      file: event.file || base.file
+    };
+  }
+  if (event.step === "done" && event.ok) {
+    const count = Number(event.count) || base.total || 0;
+    return {
+      ...base,
+      activeStep: "done",
+      failedStep: "",
+      done: true,
+      uploadPercent: 100,
+      current: count,
+      total: count,
+      file: ""
+    };
+  }
+  return {
+    ...base,
+    activeStep: event.step || base.activeStep,
+    failedStep: "",
+    done: false,
+    uploadPercent: 100,
+    current: Number.isFinite(Number(event.current)) ? Number(event.current) : base.current,
+    total: Number(event.total) > 0 ? Number(event.total) : base.total,
+    file: event.file || ""
+  };
+}
+
+function restoreStepStatus(progress, id) {
+  if (!progress) return "pending";
+  if (progress.failedStep === id) return "error";
+  if (progress.done) return "done";
+  const activeIndex = RESTORE_STEP_ORDER.indexOf(progress.activeStep);
+  const index = RESTORE_STEP_ORDER.indexOf(id);
+  if (index < activeIndex) return "done";
+  if (index === activeIndex) return "active";
+  return "pending";
+}
+
+function restoreBarPercent(progress) {
+  if (!progress || progress.failedStep) return null;
+  if (progress.done) return 100;
+  if (progress.activeStep === "upload") return Math.max(0, Math.min(100, Number(progress.uploadPercent) || 0));
+  if ((progress.activeStep === "validate" || progress.activeStep === "write") && progress.total > 0) {
+    return Math.max(0, Math.min(100, Math.round((progress.current / progress.total) * 100)));
+  }
+  return null;
+}
+
+function restoreProgressDetail(progress) {
+  if (!progress || progress.failedStep) return "";
+  if (progress.done) return "Restore finished";
+  if (progress.activeStep === "upload") {
+    return `Uploading ${formatBackupSize(progress.uploadLoaded)} of ${formatBackupSize(progress.uploadTotal)} · ${progress.uploadPercent || 0}%`;
+  }
+  if (progress.activeStep === "check") return "Checking the zip archive";
+  if (progress.activeStep === "extract") {
+    if (progress.file) return `Reading ${progress.file}${progress.current ? ` · ${progress.current} so far` : ""}`;
+    return "Reading JSON files from the backup";
+  }
+  const verb = progress.activeStep === "write" ? "Replacing" : "Checking";
+  if (progress.activeStep === "validate" || progress.activeStep === "write") {
+    const ratio = progress.total ? `${progress.current} of ${progress.total}` : "";
+    return [progress.file ? `${verb} ${progress.file}` : `${verb} JSON files`, ratio].filter(Boolean).join(" · ");
+  }
+  return "";
 }
 
 function formatBackupSize(bytes) {
@@ -128,6 +239,7 @@ const AdminSettings = ({ meetingSettings, onSaveMeetingSettings, systemData, onS
   const [restoreFile, setRestoreFile] = useState(null);
   const [restoreError, setRestoreError] = useState("");
   const [restoreSuccess, setRestoreSuccess] = useState("");
+  const [restoreProgress, setRestoreProgress] = useState(null);
   const [isRestoring, setIsRestoring] = useState(false);
   const restoreInputRef = useRef(null);
   const backupRunning = backupJob?.status === "preparing" || backupJob?.status === "running";
@@ -1005,6 +1117,7 @@ const AdminSettings = ({ meetingSettings, onSaveMeetingSettings, systemData, onS
           onChange: (event) => {
             setRestoreError("");
             setRestoreSuccess("");
+            if (!isRestoring) setRestoreProgress(null);
             setRestoreFile(event.target.files?.[0] || null);
           }
         }),
@@ -1027,21 +1140,36 @@ const AdminSettings = ({ meetingSettings, onSaveMeetingSettings, systemData, onS
             if (!confirmed) return;
             setRestoreError("");
             setRestoreSuccess("");
+            setRestoreProgress(emptyRestoreProgress(file.size));
             setIsRestoring(true);
-            const result = await restoreBackup(file);
+            const result = await restoreBackup(file, (event) => {
+              setRestoreProgress((prev) => applyRestoreProgress(prev, event));
+            });
             if (!result.ok) {
               setIsRestoring(false);
+              setRestoreProgress((prev) => prev?.failedStep ? prev : { ...(prev || emptyRestoreProgress(file.size)), failedStep: prev?.activeStep || "upload" });
               setRestoreError(result.error || "Failed to restore backup.");
               return;
             }
             const count = result.count || 0;
             setRestoreSuccess(`Restored ${count} JSON file${count === 1 ? "" : "s"}. Reloading…`);
-            window.setTimeout(() => window.location.reload(), 900);
+            window.setTimeout(() => window.location.reload(), 1400);
           },
           children: "Restore JSON files"
         })
       ] }),
-      restoreFile ? /* @__PURE__ */ jsx("p", { className: "text-xs text-slate-500", children: `${restoreFile.name} · ${formatBackupSize(restoreFile.size)}` }) : null
+      restoreFile ? /* @__PURE__ */ jsx("p", { className: "text-xs text-slate-500", children: `${restoreFile.name} · ${formatBackupSize(restoreFile.size)}` }) : null,
+      restoreProgress ? /* @__PURE__ */ jsxs("div", { className: "max-w-3xl space-y-3", children: [
+        /* @__PURE__ */ jsx("div", { className: "h-2 overflow-hidden rounded-full bg-slate-100", children: /* @__PURE__ */ jsx("div", { className: `h-full transition-all duration-300 ${restoreProgress.failedStep ? "bg-rose-500" : restoreProgress.done ? "bg-emerald-600" : "bg-slate-900"} ${restoreBarPercent(restoreProgress) == null ? "w-1/3 animate-pulse" : ""}`, style: restoreBarPercent(restoreProgress) == null ? undefined : { width: `${restoreBarPercent(restoreProgress)}%` } }) }),
+        restoreProgressDetail(restoreProgress) ? /* @__PURE__ */ jsx("p", { className: "text-xs text-slate-600", children: restoreProgressDetail(restoreProgress) }) : null,
+        /* @__PURE__ */ jsx("ol", { className: "space-y-1.5", children: RESTORE_STEP_ORDER.map((id) => {
+          const status = restoreStepStatus(restoreProgress, id);
+          return /* @__PURE__ */ jsxs("li", { className: `flex items-center gap-2 text-xs ${status === "pending" ? "text-slate-400" : status === "error" ? "text-rose-700" : "text-slate-700"}`, children: [
+            /* @__PURE__ */ jsx("span", { className: "flex h-4 w-4 shrink-0 items-center justify-center", children: status === "done" ? /* @__PURE__ */ jsx(Check, { size: 14, className: "text-emerald-600" }) : status === "active" ? /* @__PURE__ */ jsx(Loader2, { size: 14, className: "animate-spin text-slate-700" }) : status === "error" ? /* @__PURE__ */ jsx("span", { className: "h-2.5 w-2.5 rounded-full bg-rose-500" }) : /* @__PURE__ */ jsx("span", { className: "h-2.5 w-2.5 rounded-full border border-slate-300" }) }),
+            /* @__PURE__ */ jsx("span", { className: status === "active" ? "font-medium text-slate-900" : "", children: RESTORE_STEP_LABELS[id] })
+          ] }, id);
+        }) })
+      ] }) : null
     ] })
   ] });
 };

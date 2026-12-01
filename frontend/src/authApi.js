@@ -2725,22 +2725,63 @@ export async function downloadBackup(name, sizeBytes) {
   }
 }
 
-export async function restoreBackup(file) {
-  if (!file) return { ok: false, error: "Choose a backup zip file." };
-  try {
-    const res = await fetch(`${API_BASE}/api/backups/restore`, {
-      method: "POST",
-      headers: { "Content-Type": "application/zip" },
-      body: file,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || "Failed to restore backup." };
+function parseRestoreEvents(text) {
+  const events = [];
+  for (const line of String(text || "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      events.push(JSON.parse(trimmed));
+    } catch {
+      // Ignore a partial line. The caller keeps it for the next chunk.
     }
-    return { ok: true, count: Number(data.count) || 0, files: Array.isArray(data.files) ? data.files : [] };
-  } catch {
-    return { ok: false, error: "Cannot reach the server." };
   }
+  return events;
+}
+
+export function restoreBackup(file, onProgress) {
+  if (!file) return Promise.resolve({ ok: false, error: "Choose a backup zip file." });
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_BASE}/api/backups/restore`);
+    xhr.setRequestHeader("Content-Type", "application/zip");
+    xhr.timeout = 30 * 60 * 1000;
+    let seen = 0;
+    const emitNew = () => {
+      const fresh = xhr.responseText.slice(seen);
+      const lastBreak = fresh.lastIndexOf("\n");
+      if (lastBreak === -1) return;
+      const chunk = fresh.slice(0, lastBreak + 1);
+      seen += chunk.length;
+      if (typeof onProgress !== "function") return;
+      for (const event of parseRestoreEvents(chunk)) onProgress(event);
+    };
+    xhr.upload.onprogress = (event) => {
+      if (typeof onProgress !== "function") return;
+      const total = event.lengthComputable ? event.total : file.size;
+      const loaded = event.loaded || 0;
+      const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+      onProgress({ phase: "upload", step: "upload", loaded, total, percent });
+    };
+    xhr.onprogress = () => emitNew();
+    xhr.onerror = () => resolve({ ok: false, error: "Cannot reach the server." });
+    xhr.ontimeout = () => resolve({ ok: false, error: "The restore took too long and was stopped." });
+    xhr.onload = () => {
+      emitNew();
+      const rest = xhr.responseText.slice(seen).trim();
+      if (rest && typeof onProgress === "function") {
+        for (const event of parseRestoreEvents(rest)) onProgress(event);
+      }
+      const events = parseRestoreEvents(xhr.responseText);
+      const last = events[events.length - 1] || null;
+      if (xhr.status >= 200 && xhr.status < 300 && last?.ok) {
+        resolve({ ok: true, count: Number(last.count) || 0 });
+        return;
+      }
+      resolve({ ok: false, error: last?.error || "Failed to restore backup." });
+    };
+    xhr.send(file);
+  });
 }
 
 export async function decideInvoiceAmountChangeRequest(requestId, payload) {

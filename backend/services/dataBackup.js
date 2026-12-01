@@ -93,8 +93,9 @@ with zf:
                 if remaining < 0:
                     fail("A JSON file in the backup is too large: " + "/".join(parts))
                 out.write(chunk)
+        print("file:" + "/".join(parts), flush=True)
 
-print(count)
+print("count:" + str(count), flush=True)
 `;
 
 function backupError(message, status = 500) {
@@ -957,21 +958,50 @@ function startBackup() {
   return describeJob(job);
 }
 
-function runProcess(command, args, options = {}) {
+function spawnExtract(command, args, onFile) {
   return new Promise((resolve, reject) => {
-    execFile(command, args, { timeout: 10 * 60 * 1000, maxBuffer: 1024 * 1024, ...options }, (error, stdout, stderr) => {
-      if (error) {
-        error.stderr = String(stderr || "").trim();
-        error.stdout = String(stdout || "");
-        reject(error);
+    const child = spawn(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let announced = 0;
+    let count = 0;
+    const takeLines = () => {
+      let index = stdout.indexOf("\n");
+      while (index !== -1) {
+        const line = stdout.slice(0, index).trim();
+        stdout = stdout.slice(index + 1);
+        if (line.startsWith("file:")) {
+          announced += 1;
+          const file = line.slice(5);
+          if (file && typeof onFile === "function") onFile(file, announced);
+        } else if (line.startsWith("count:")) {
+          count = Number(line.slice(6)) || count;
+        }
+        index = stdout.indexOf("\n");
+      }
+    };
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString();
+      takeLines();
+    });
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < 4000) stderr += chunk.toString();
+    });
+    child.on("error", (error) => reject(error));
+    child.on("close", (code) => {
+      takeLines();
+      if (code === 0) {
+        resolve(count || announced);
         return;
       }
-      resolve({ stdout: String(stdout || ""), stderr: String(stderr || "").trim() });
+      const error = new Error(stderr.trim() || `Could not read the backup archive (exit ${code}).`);
+      error.stderr = stderr.trim();
+      reject(error);
     });
   });
 }
 
-async function extractJsonWithPython(zipPath, destDir) {
+async function extractJsonWithPython(zipPath, destDir, onFile) {
   const scriptPath = path.join(destDir, ".extract-json.py");
   await fs.writeFile(scriptPath, EXTRACT_JSON_SCRIPT, "utf8");
   const args = [
@@ -985,8 +1015,7 @@ async function extractJsonWithPython(zipPath, destDir) {
   let lastError = null;
   for (const command of ["python3", "python"]) {
     try {
-      const result = await runProcess(command, args);
-      return Number(result.stdout.trim()) || 0;
+      return await spawnExtract(command, args, onFile);
     } catch (error) {
       if (error && error.code === "ENOENT") {
         lastError = error;
@@ -1035,7 +1064,7 @@ async function collectExtractedJson(dir, prefix, out) {
   }
 }
 
-async function restoreJsonFromZip(zipPath, targetDir = DATA_DIR) {
+async function restoreJsonFromZip(zipPath, targetDir = DATA_DIR, onProgress) {
   if (restoreInProgress) {
     throw backupError("A restore is already in progress.", 409);
   }
@@ -1044,7 +1073,13 @@ async function restoreJsonFromZip(zipPath, targetDir = DATA_DIR) {
   }
   restoreInProgress = true;
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "data-restore-"));
+  let step = "check";
+  const report = (event) => {
+    if (event?.step) step = event.step;
+    if (typeof onProgress === "function") onProgress(event);
+  };
   try {
+    report({ step: "check", status: "active" });
     let header;
     const handle = await fs.open(zipPath, "r");
     try {
@@ -1057,7 +1092,10 @@ async function restoreJsonFromZip(zipPath, targetDir = DATA_DIR) {
       throw backupError("The uploaded file is not a valid zip archive.", 400);
     }
 
-    await extractJsonWithPython(zipPath, scratch);
+    report({ step: "extract", status: "active", current: 0 });
+    await extractJsonWithPython(zipPath, scratch, (file, current) => {
+      report({ step: "extract", status: "active", current, file });
+    });
     const extracted = [];
     await collectExtractedJson(scratch, "", extracted);
     if (!extracted.length) {
@@ -1065,7 +1103,10 @@ async function restoreJsonFromZip(zipPath, targetDir = DATA_DIR) {
     }
 
     const pending = [];
-    for (const file of extracted) {
+    report({ step: "validate", status: "active", current: 0, total: extracted.length });
+    for (let index = 0; index < extracted.length; index += 1) {
+      const file = extracted[index];
+      report({ step: "validate", status: "active", current: index + 1, total: extracted.length, file: file.rel });
       const target = resolveInsideDir(targetDir, file.rel);
       const raw = await fs.readFile(file.full);
       if (raw.length > MAX_RESTORE_JSON_FILE_BYTES) {
@@ -1077,17 +1118,23 @@ async function restoreJsonFromZip(zipPath, targetDir = DATA_DIR) {
       } catch {
         throw backupError(`Invalid JSON in ${file.rel}. Nothing was changed.`, 400);
       }
-      pending.push({ target, text });
+      pending.push({ target, text, file: file.rel });
     }
 
     const restored = [];
-    for (const file of pending) {
+    report({ step: "write", status: "active", current: 0, total: pending.length });
+    for (let index = 0; index < pending.length; index += 1) {
+      const file = pending[index];
+      report({ step: "write", status: "active", current: index + 1, total: pending.length, file: file.file });
       await withFileLock(file.target, () => atomicWriteFile(file.target, file.text));
       restored.push(path.relative(path.resolve(targetDir), file.target).split(path.sep).join("/"));
     }
     clearJsonCache();
     restored.sort((a, b) => a.localeCompare(b));
     return { count: restored.length, files: restored };
+  } catch (error) {
+    if (error && !error.failedStep) error.failedStep = step;
+    throw error;
   } finally {
     restoreInProgress = false;
     await fs.rm(scratch, { recursive: true, force: true }).catch(() => {});

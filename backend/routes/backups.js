@@ -124,12 +124,40 @@ async function handle(req, res, url) {
   if (url.pathname === "/api/backups/restore" && req.method === "POST") {
     if (req.socket) req.socket.setTimeout(30 * 60 * 1000);
     let zipPath = "";
+    let started = false;
+    const sendEvent = (event) => {
+      try {
+        if (res.writableEnded || res.destroyed) return;
+        if (!started) {
+          started = true;
+          res.statusCode = 200;
+          Object.entries(corsHeaders()).forEach(([key, value]) => res.setHeader(key, value));
+          res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store");
+          res.setHeader("X-Accel-Buffering", "no");
+          if (typeof res.flushHeaders === "function") res.flushHeaders();
+        }
+        res.write(`${JSON.stringify(event)}\n`);
+      } catch {
+        // The browser can disconnect while the restore continues.
+      }
+    };
     try {
       zipPath = await saveUploadedZip(req);
-      const result = await restoreJsonFromZip(zipPath);
-      sendJson(res, 200, { ok: true, count: result.count, files: result.files });
+      const result = await restoreJsonFromZip(zipPath, undefined, sendEvent);
+      sendEvent({ step: "done", ok: true, count: result.count });
+      if (!res.writableEnded) res.end();
     } catch (error) {
-      sendBackupError(res, error, "Failed to restore backup.");
+      if (!started) {
+        sendBackupError(res, error, "Failed to restore backup.");
+      } else if (!res.writableEnded) {
+        res.end(`${JSON.stringify({
+          step: "error",
+          ok: false,
+          failedStep: error?.failedStep || "check",
+          error: error?.message || "Failed to restore backup.",
+        })}\n`);
+      }
     } finally {
       if (zipPath) await fs.unlink(zipPath).catch(() => {});
     }
