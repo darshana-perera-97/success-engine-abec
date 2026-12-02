@@ -2745,7 +2745,6 @@ export function restoreBackup(file, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${API_BASE}/api/backups/restore`);
     xhr.setRequestHeader("Content-Type", "application/zip");
-    xhr.timeout = 30 * 60 * 1000;
     let seen = 0;
     const emitNew = () => {
       const fresh = xhr.responseText.slice(seen);
@@ -2765,7 +2764,6 @@ export function restoreBackup(file, onProgress) {
     };
     xhr.onprogress = () => emitNew();
     xhr.onerror = () => resolve({ ok: false, error: "Cannot reach the server." });
-    xhr.ontimeout = () => resolve({ ok: false, error: "The restore took too long and was stopped." });
     xhr.onload = () => {
       emitNew();
       const rest = xhr.responseText.slice(seen).trim();

@@ -6,7 +6,31 @@ const path = require("path");
 const { corsHeaders, sendJson } = require("../lib/httpUtils");
 const { deleteBackup, getBackupJob, listBackups, resolveBackupPath, restoreJsonFromZip, startBackup } = require("../services/dataBackup");
 
-const MAX_RESTORE_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_RESTORE_UPLOAD_BYTES = 64 * 1024 * 1024 * 1024;
+const MAX_RESTORE_UPLOAD_LABEL = "64 GB";
+
+let restoreUploads = 0;
+let previousRequestTimeout;
+
+function beginRestoreRequest(req) {
+  if (req.socket) req.socket.setTimeout(0);
+  const server = req.socket && req.socket.server;
+  if (server && restoreUploads === 0) {
+    previousRequestTimeout = server.requestTimeout;
+    server.requestTimeout = 0;
+  }
+  restoreUploads += 1;
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    restoreUploads = Math.max(0, restoreUploads - 1);
+    if (restoreUploads === 0 && server && previousRequestTimeout != null) {
+      server.requestTimeout = previousRequestTimeout;
+      previousRequestTimeout = undefined;
+    }
+  };
+}
 
 function backupNameFromPath(pathname) {
   const prefix = "/api/backups/";
@@ -53,7 +77,7 @@ function saveUploadedZip(req) {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers["content-length"]);
     if (Number.isFinite(declared) && declared > MAX_RESTORE_UPLOAD_BYTES) {
-      const error = new Error("Backup file is too large. The limit is 2 GB.");
+      const error = new Error(`Backup file is too large. The limit is ${MAX_RESTORE_UPLOAD_LABEL}.`);
       error.status = 413;
       reject(error);
       return;
@@ -73,7 +97,7 @@ function saveUploadedZip(req) {
     req.on("data", (chunk) => {
       received += chunk.length;
       if (received > MAX_RESTORE_UPLOAD_BYTES) {
-        const error = new Error("Backup file is too large. The limit is 2 GB.");
+        const error = new Error(`Backup file is too large. The limit is ${MAX_RESTORE_UPLOAD_LABEL}.`);
         error.status = 413;
         req.destroy();
         fail(error);
@@ -122,7 +146,7 @@ async function handle(req, res, url) {
   }
 
   if (url.pathname === "/api/backups/restore" && req.method === "POST") {
-    if (req.socket) req.socket.setTimeout(30 * 60 * 1000);
+    const endRestoreRequest = beginRestoreRequest(req);
     let zipPath = "";
     let started = false;
     const sendEvent = (event) => {
@@ -159,6 +183,7 @@ async function handle(req, res, url) {
         })}\n`);
       }
     } finally {
+      endRestoreRequest();
       if (zipPath) await fs.unlink(zipPath).catch(() => {});
     }
     return true;

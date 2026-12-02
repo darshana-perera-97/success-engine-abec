@@ -1103,7 +1103,7 @@ const AdminSettings = ({ meetingSettings, onSaveMeetingSettings, systemData, onS
           /* @__PURE__ */ jsx(Upload, { size: 18, className: "text-slate-600" }),
           /* @__PURE__ */ jsx("h3", { className: "text-base font-semibold text-slate-900", children: "Restore" })
         ] }),
-        /* @__PURE__ */ jsx("p", { className: "text-xs text-slate-500 max-w-2xl", children: "Upload a backup zip. After you confirm, JSON files on the server are replaced with the JSON files from that zip. Other files, including WhatsApp connection files, are left unchanged." })
+        /* @__PURE__ */ jsx("p", { className: "text-xs text-slate-500 max-w-2xl", children: "Upload a backup zip up to 64 GB, including backups larger than 6 GB. After you confirm, JSON files on the server are replaced with the JSON files from that zip. Other files, including WhatsApp connection files, are left unchanged." })
       ] }),
       restoreError ? /* @__PURE__ */ jsx("div", { className: "text-xs text-rose-700 bg-rose-50 border border-rose-100 rounded-lg px-3 py-2", children: restoreError }) : null,
       restoreSuccess ? /* @__PURE__ */ jsx("div", { className: "text-xs text-emerald-700 bg-emerald-50 border border-emerald-100 rounded-lg px-3 py-2", children: restoreSuccess }) : null,
